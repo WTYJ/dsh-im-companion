@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, join } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import {
   beijingDateParts,
   computeNextProactiveTimestamp,
@@ -39,6 +39,48 @@ const PKG_META = (() => {
 })();
 
 const STICKER_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+const IM_RPC_PREFIX_RE = /^(qq|feishu|wechat|wecom|telegram|matrix|discord|slack|dingtalk)-/i;
+
+function isImMessageSource(source) {
+  if (!source || typeof source !== 'object') return false;
+  if (source.kind === 'plugin:dsh-im') return true;
+  return typeof source.rpcId === 'string' && IM_RPC_PREFIX_RE.test(source.rpcId);
+}
+
+function hasImSignalInAgent(agent) {
+  const events = snapshotEventsOf(agent);
+  const start = Math.max(0, events.length - 40);
+  for (let i = events.length - 1; i >= start; i -= 1) {
+    const ev = events[i];
+    if (ev?.type === 'user/message' && isImMessageSource(ev.data?.source)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizePathKey(dirPath) {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) return null;
+  try {
+    return resolve(dirPath.trim()).replace(/[\\/]+$/, '');
+  } catch {
+    return dirPath.trim().replace(/[\\/]+$/, '');
+  }
+}
+
+function isConfiguredProtectedWorkspace(workspaceDir, fileGuardConfig) {
+  const target = normalizePathKey(workspaceDir);
+  if (!target) return false;
+  const configured = [
+    ...(Array.isArray(fileGuardConfig?.workspaceDirs) ? fileGuardConfig.workspaceDirs : []),
+    join(homedir(), '.dsh', 'im'),
+  ];
+  for (const dir of configured) {
+    const norm = normalizePathKey(dir);
+    if (norm && norm === target) return true;
+  }
+  return false;
+}
 
 function sessionIdOf(session) {
   const id = session?.id ?? session?.sessionId ?? session?.header?.id;
@@ -535,7 +577,7 @@ function mountSettingsHttp(
  * Observe global `session/event` stream so single-bubble proactive turns
  * (where `im_send_bubbles` was not called) and user replies are 100% tracked.
  */
-export function installSessionEventObserver(eventCtx, proactiveTracker, getConfig) {
+export function installSessionEventObserver(eventCtx, proactiveTracker, getConfig, { isImSession = null } = {}) {
   if (typeof eventCtx?.on !== 'function') return null;
   const turnStates = new Map();
 
@@ -550,6 +592,7 @@ export function installSessionEventObserver(eventCtx, proactiveTracker, getConfi
         turnKey: `${sessionId}\u0000${turn}`,
         sawUser: false,
         sawProactive: false,
+        isIm: typeof isImSession === 'function' ? Boolean(isImSession(sessionId, session, event)) : true,
       });
       return;
     }
@@ -557,9 +600,18 @@ export function installSessionEventObserver(eventCtx, proactiveTracker, getConfi
     if (event.type === 'user/message') {
       let st = turnStates.get(sessionId);
       if (!st) {
-        st = { turn: 0, turnKey: `${sessionId}\u00000`, sawUser: false, sawProactive: false };
+        st = {
+          turn: 0,
+          turnKey: `${sessionId}\u00000`,
+          sawUser: false,
+          sawProactive: false,
+          isIm: typeof isImSession === 'function' ? Boolean(isImSession(sessionId, session, event)) : true,
+        };
         turnStates.set(sessionId, st);
+      } else if (!st.isIm && typeof isImSession === 'function' && isImSession(sessionId, session, event)) {
+        st.isIm = true;
       }
+      if (!st.isIm) return;
       const src = event.data?.source;
       if (src?.kind === 'schedule' || src?.form === 'notice') {
         st.sawProactive = true;
@@ -572,7 +624,7 @@ export function installSessionEventObserver(eventCtx, proactiveTracker, getConfi
 
     if (event.type === 'turn/end') {
       const st = turnStates.get(sessionId);
-      if (st && st.sawProactive && !st.sawUser) {
+      if (st && st.isIm && st.sawProactive && !st.sawUser) {
         const cfg = getConfig();
         if (cfg.enabled && cfg.proactiveGuard?.enabled) {
           proactiveTracker.checkOrCommitProactive(st.turnKey, cfg.proactiveGuard, { commit: true });
@@ -856,6 +908,7 @@ export function createCompanionPlugin({
       const turnBubbleCounts = new Map();
       const turnSentTexts = new Map();
       const sessionBindingCache = new Map();
+      let activeDshIm = ctx?.dshIm ?? null;
       let lastBubbleTrace = null;
       const proactiveTracker = createProactiveStateTracker({
         stateFile: stateFilePathFrom(baseConfig),
@@ -871,6 +924,20 @@ export function createCompanionPlugin({
       const getConfig = () => resolveLiveConfig(baseConfig);
       const setRuntimeConfig = (updated) => { baseConfig = updated; };
       const getTurnKey = (sessionId, agent) => `${sessionId}\u0000${currentTurnOf(agent)}`;
+      const isImSessionForObserver = (sessionId, session, event) => {
+        if (sessionBindingCache.has(sessionId)) return true;
+        if (typeof activeDshIm?.describeConversationSync === 'function') {
+          try {
+            if (activeDshIm.describeConversationSync(sessionId)?.botId) return true;
+          } catch {
+            // ignore
+          }
+        }
+        if (isImMessageSource(event?.data?.source)) return true;
+        const sessWs = session?.workspace ?? session?.cwd ?? session?.header?.cwd ?? null;
+        if (sessWs && isConfiguredProtectedWorkspace(sessWs, getConfig().fileGuard)) return true;
+        return false;
+      };
 
       // Apply file guard & keep-awake at startup
       const initialCfg = getConfig();
@@ -895,7 +962,7 @@ export function createCompanionPlugin({
 
       // 2. Mount global `session/event` & `dsh-im/session-unbind` observers
       if (typeof ctx?.on === 'function') {
-        installSessionEventObserver(ctx, proactiveTracker, getConfig);
+        installSessionEventObserver(ctx, proactiveTracker, getConfig, { isImSession: isImSessionForObserver });
         const disposeBindingGuard = installSessionBindingGuard(ctx, supersededTracker, getConfig, logger, {
           bindingCache: sessionBindingCache,
         });
@@ -907,6 +974,7 @@ export function createCompanionPlugin({
       // 3. Mount Agent tools & systemPrompt when `dshIm`, `tools`, `systemPrompt` are ready
       const installAgentCapabilities = (toolCtx) => {
         const dshIm = toolCtx?.dshIm ?? ctx?.dshIm;
+        if (dshIm) activeDshIm = dshIm;
         const tools = toolCtx?.tools ?? ctx?.tools;
         const systemPrompt = toolCtx?.systemPrompt ?? ctx?.systemPrompt;
         if (!dshIm || typeof tools?.register !== 'function' || typeof systemPrompt?.context !== 'function') {
@@ -914,8 +982,38 @@ export function createCompanionPlugin({
         }
 
         if (typeof toolCtx?.on === 'function' && typeof ctx?.on !== 'function') {
-          installSessionEventObserver(toolCtx, proactiveTracker, getConfig);
+          installSessionEventObserver(toolCtx, proactiveTracker, getConfig, { isImSession: isImSessionForObserver });
         }
+
+        const resolveAgentImScope = async (agent, cfg) => {
+          const ws = workspaceOf(agent);
+          const sessionId = sessionIdOf(agent?.session);
+          let described = sessionId && typeof dshIm.describeConversationSync === 'function'
+            ? dshIm.describeConversationSync(sessionId)
+            : null;
+          if (!described?.botId && sessionId && sessionBindingCache.has(sessionId)) {
+            described = sessionBindingCache.get(sessionId);
+          }
+          if (!described?.botId && sessionId && typeof dshIm.describeConversation === 'function') {
+            try {
+              const resolved = await dshIm.describeConversation(sessionId);
+              if (resolved?.botId) {
+                described = resolved;
+                cacheSessionBinding(sessionBindingCache, sessionId, resolved);
+              }
+            } catch {
+              // ignore lookup errors
+            }
+          }
+          const isBoundIm = Boolean(described?.botId);
+          const hasImSignal = hasImSignalInAgent(agent);
+          const isProtectedWs = isConfiguredProtectedWorkspace(ws, cfg.fileGuard);
+          const turnKind = classifyCurrentTurn(agent);
+          const inImScope = isBoundIm
+            || hasImSignal
+            || (isProtectedWs && (turnKind === 'proactive' || cfg.fallbackTarget.enabled));
+          return { ws, sessionId, described, isBoundIm, hasImSignal, isProtectedWs, turnKind, inImScope };
+        };
 
         const sendBubblesTool = Object.freeze({
           name: 'im_send_bubbles',
@@ -971,6 +1069,11 @@ export function createCompanionPlugin({
             const isSuperseded = supersededTracker.isSuperseded(sessionId);
             if (isSuperseded && cfg.sessionSwitchGuard?.enabled && cfg.sessionSwitchGuard?.blockFallbackDelivery) {
               return { sentCount: 0, sentMessages: [], skipped: true, reason: 'session superseded by a newer IM session' };
+            }
+
+            const scope = await resolveAgentImScope(exec?.agent, cfg);
+            if (!scope.inImScope) {
+              return { sentCount: 0, sentMessages: [], skipped: true, reason: 'current session is not an IM session' };
             }
 
             const turnKind = classifyCurrentTurn(exec?.agent);
@@ -1211,9 +1314,39 @@ export function createCompanionPlugin({
           },
         });
 
-        tools.register(sendBubblesTool);
-        tools.register(listStickersTool);
-        tools.register(listImportantDatesTool);
+        tools.register(sendBubblesTool, {
+          when: async ({ agent } = {}) => {
+            const cfg = getConfig();
+            if (!cfg.enabled || !cfg.multiBubble.enabled) return false;
+            const scope = await resolveAgentImScope(agent, cfg);
+            if (!scope.inImScope) return false;
+            if (
+              cfg.sessionSwitchGuard?.enabled
+              && cfg.sessionSwitchGuard?.blockFallbackDelivery
+              && supersededTracker.isSuperseded(scope.sessionId)
+            ) {
+              return false;
+            }
+            const activeChannel = scope.described?.channel ?? cfg.fallbackTarget.preferredChannel;
+            return channelAllowed(activeChannel, cfg.multiBubble.channels);
+          },
+        });
+        tools.register(listStickersTool, {
+          when: async ({ agent } = {}) => {
+            const cfg = getConfig();
+            if (!cfg.enabled || !cfg.sticker.enabled) return false;
+            const scope = await resolveAgentImScope(agent, cfg);
+            return scope.inImScope && scanStickers(scope.ws, cfg.sticker.dirName).length > 0;
+          },
+        });
+        tools.register(listImportantDatesTool, {
+          when: async ({ agent } = {}) => {
+            const cfg = getConfig();
+            if (!cfg.enabled || !cfg.importantDates.enabled) return false;
+            const scope = await resolveAgentImScope(agent, cfg);
+            return scope.inImScope && scanImportantDates(scope.ws, cfg.importantDates, nowFn()).fileFound;
+          },
+        });
 
         // Mount IM-only pre-reply pause middleware for single-bubble replies
         const preReplyCtx = typeof toolCtx?.on === 'function' ? toolCtx : ctx;
@@ -1234,9 +1367,8 @@ export function createCompanionPlugin({
           text: (assembly) => {
             const cfg = getConfig();
             if (!cfg.enabled) return '';
-            const ws = workspaceOf(assembly?.agent);
-            applyFileGuard(cfg.fileGuard, ws);
 
+            const ws = workspaceOf(assembly?.agent);
             const sessionId = sessionIdOf(assembly?.agent?.session);
             let described = sessionId && typeof dshIm.describeConversationSync === 'function'
               ? dshIm.describeConversationSync(sessionId)
@@ -1258,12 +1390,24 @@ export function createCompanionPlugin({
               return '【旧会话已淘汰防分身】当前会话已被新的 IM 会话替代解绑。请勿再向 IM 发送消息，也不要再创建新的定时提醒；请立即使用定时任务管理工具取消本会话名下所有剩余待触发的定时任务。';
             }
 
-            if (!described?.botId && !cfg.fallbackTarget.enabled) return '';
-
+            const isBoundIm = Boolean(described?.botId);
+            const hasImSignal = hasImSignalInAgent(assembly?.agent);
+            const isProtectedWs = isConfiguredProtectedWorkspace(ws, cfg.fileGuard);
             const turnKind = classifyCurrentTurn(assembly?.agent);
+
+            // Strictly stay silent on non-IM desktop conversations in unrelated workspaces
+            const inImScope = isBoundIm
+              || hasImSignal
+              || (isProtectedWs && (turnKind === 'proactive' || cfg.fallbackTarget.enabled));
+            if (!inImScope) return '';
+
+            if (isBoundIm || isProtectedWs) {
+              applyFileGuard(cfg.fileGuard, ws);
+            }
+
             const turnKey = getTurnKey(sessionId ?? 'no-session', assembly?.agent);
 
-            if (turnKind === 'user') {
+            if (turnKind === 'user' && (isBoundIm || hasImSignal)) {
               proactiveTracker.onUserTurn();
             }
 
@@ -1281,7 +1425,7 @@ export function createCompanionPlugin({
               }
             }
 
-            if (cfg.fileGuard.enabled) {
+            if (cfg.fileGuard.enabled && (isBoundIm || isProtectedWs)) {
               lines.push(
                 `核心文件只读锁已开启：${cfg.fileGuard.protectedFiles.join('、')} 已被系统锁定为只读，严禁修改，所有新记忆请写入 记忆.md 或 日记/。`,
               );

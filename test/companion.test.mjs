@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -979,5 +979,139 @@ test('QQ async describeConversation fallback enables preReplyPause, handoff noti
     assert.ok(data.lastBubbleTrace.tailPauseMs >= 1200);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('non-IM desktop sessions are completely isolated from fileGuard, prompt injection, tools, and proactive counter', async () => {
+  const desktopDir = mkdtempSync(join(tmpdir(), 'dsh-im-desktop-proj-'));
+  const botDir = mkdtempSync(join(tmpdir(), 'dsh-im-bot-ws-'));
+  try {
+    const desktopAgents = join(desktopDir, 'AGENTS.md');
+    const botAgents = join(botDir, 'AGENTS.md');
+    writeFileSync(desktopAgents, '# normal coding project', 'utf8');
+    writeFileSync(botAgents, '# bot persona', 'utf8');
+    chmodSync(desktopAgents, 0o644);
+    chmodSync(botAgents, 0o644);
+
+    const listeners = new Map();
+    const prompts = [];
+    const registeredTools = new Map();
+    const sent = [];
+    let httpHandler = null;
+    const ctx = {
+      logger: () => ({ info() {}, warn() {}, error() {} }),
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+        return () => {};
+      },
+      webServer: {
+        register(entry) { httpHandler = entry.handler; return () => {}; },
+      },
+      dshIm: {
+        describeConversationSync: (sid) => (sid === 'im-sess' ? { botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' } : null),
+        async describeConversation(sid) {
+          return sid === 'im-sess' ? { botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' } : null;
+        },
+        async listBots() { return [{ botId: 'bot1', channel: 'qq' }]; },
+        async listTargets() { return [{ targetId: 'daily-qq' }]; },
+        async send(botId, target, text) { sent.push({ botId, target, text }); return { sent: true }; },
+      },
+      tools: { register(tool, opts) { registeredTools.set(tool.name, { tool, opts }); } },
+      systemPrompt: { context(p) { prompts.push(p); } },
+    };
+
+    const plugin = createCompanionPlugin({
+      nowFn: () => Date.parse('2026-11-24T06:00:00Z'), // 14:00 Beijing
+      sleepFn: async () => {},
+      keepAwakeFactory: () => ({
+        apply: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+        stop: () => {},
+        getStatus: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+      }),
+    });
+    plugin.apply(ctx, {
+      configFile: false,
+      fallbackTarget: { enabled: true },
+      fileGuard: { enabled: true, workspaceDirs: [botDir], protectedFiles: ['AGENTS.md'] },
+      proactiveGuard: { enabled: true, maxUnreplied: 3, cooldownMinutes: 180 },
+      multiBubble: { enabled: true },
+    });
+
+    const desktopAgent = { workspace: desktopDir, session: { id: 'desktop-sess-1', events: [] } };
+    const imAgent = { workspace: botDir, session: { id: 'im-sess', events: [] } };
+
+    // 1. Desktop session in unrelated coding workspace -> ZERO prompt injection, AGENTS.md stays writable!
+    const desktopPrompt = prompts[0].text({ agent: desktopAgent });
+    assert.equal(desktopPrompt, '');
+    assert.notEqual(statSync(desktopAgents).mode & 0o200, 0, 'Desktop AGENTS.md must remain writable');
+
+    // All 3 IM tools are hidden from non-IM desktop sessions via `when()`
+    assert.equal(await registeredTools.get('im_send_bubbles').opts.when({ agent: desktopAgent }), false);
+    assert.equal(await registeredTools.get('im_list_stickers').opts.when({ agent: desktopAgent }), false);
+    assert.equal(await registeredTools.get('im_list_important_dates').opts.when({ agent: desktopAgent }), false);
+
+    // Defense-in-depth: direct invocation of im_send_bubbles from desktop session refuses fallback delivery
+    const directRes = await registeredTools.get('im_send_bubbles').tool.execute(
+      { messages: ['不应泄漏到QQ'] },
+      { agent: desktopAgent },
+    );
+    assert.equal(directRes.skipped, true);
+    assert.equal(sent.length, 0);
+
+    // IM session still sees im_send_bubbles
+    assert.equal(await registeredTools.get('im_send_bubbles').opts.when({ agent: imAgent }), true);
+
+    // Bot workspace AGENTS.md is properly protected
+    assert.equal(statSync(botAgents).mode & 0o200, 0, 'Configured bot AGENTS.md must be read-only');
+
+    // 2. IM proactive turn increments counter; desktop user message must NOT reset it!
+    const emitEvent = (session, event) => {
+      for (const fn of listeners.get('session/event') || []) fn(session, event);
+    };
+    emitEvent({ id: 'im-sess', workspace: botDir }, { type: 'turn/start', data: { turn: 1 } });
+    emitEvent({ id: 'im-sess', workspace: botDir }, { type: 'user/message', data: { source: { kind: 'schedule' } } });
+    emitEvent({ id: 'im-sess', workspace: botDir }, { type: 'turn/end', data: { turn: 1 } });
+
+    // Desktop user chats in unrelated project -> must NOT reset IM unrepliedCount
+    emitEvent({ id: 'desktop-sess-1', workspace: desktopDir }, { type: 'turn/start', data: { turn: 1 } });
+    emitEvent({ id: 'desktop-sess-1', workspace: desktopDir }, { type: 'user/message', data: { source: { kind: 'user' } } });
+    emitEvent({ id: 'desktop-sess-1', workspace: desktopDir }, { type: 'turn/end', data: { turn: 1 } });
+
+    // Verify IM session still sees 1/3 unreplied (via GET settings and proactive turn prompt)
+    let stateBody = '';
+    httpHandler(
+      { method: 'GET' },
+      { statusCode: 0, setHeader() {}, end(t) { stateBody = t; } },
+    );
+    assert.equal(JSON.parse(stateBody).proactiveState?.unrepliedCount, 1);
+
+    const imPrompt = prompts[0].text({
+      agent: {
+        workspace: botDir,
+        session: {
+          id: 'im-sess',
+          events: [{ type: 'user/message', data: { source: { kind: 'schedule' } } }],
+        },
+      },
+    });
+    assert.match(imPrompt, /核心文件只读锁已开启/);
+    assert.match(imPrompt, /1\/3/);
+
+    // 3. Cold QQ session (sync returns null, but event carries qq- rpcId) still gets IM guidance!
+    const coldQqPrompt = prompts[0].text({
+      agent: {
+        workspace: botDir,
+        session: {
+          id: 'cold-qq-sess',
+          events: [{ type: 'user/message', data: { source: { kind: 'user', rpcId: 'qq-12345' } } }],
+        },
+      },
+    });
+    assert.match(coldQqPrompt, /IM 分气泡发送已开启/);
+  } finally {
+    try { chmodSync(join(botDir, 'AGENTS.md'), 0o644); } catch {}
+    rmSync(desktopDir, { recursive: true, force: true });
+    rmSync(botDir, { recursive: true, force: true });
   }
 });

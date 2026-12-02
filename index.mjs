@@ -175,6 +175,77 @@ export function detectMultiBubbleDrift(agent) {
   return false;
 }
 
+/**
+ * Detect whether the model has locked into emitting the exact same number of
+ * bubbles across the last `streakLength` completed turns (e.g. a monotonous
+ * 3-bubble template every single turn), so we can nudge it to vary rhythm.
+ */
+export function detectBubbleCountMonotony(agent, { streakLength = 3 } = {}) {
+  const events = snapshotEventsOf(agent);
+  if (events.length === 0) return { monotonous: false, repeatedCount: null, streak: 0 };
+
+  const completedCounts = [];
+  let inTurn = false;
+  let leadingBubbles = 0;
+  let hasFinalText = false;
+
+  const flushTurn = () => {
+    if (inTurn && hasFinalText) {
+      completedCounts.push(leadingBubbles + 1);
+    }
+    inTurn = false;
+    leadingBubbles = 0;
+    hasFinalText = false;
+  };
+
+  for (const ev of events) {
+    if (ev?.type === 'turn/start') {
+      flushTurn();
+      inTurn = true;
+      continue;
+    }
+    if (!inTurn) continue;
+
+    if (ev?.type === 'tool/call' && ev.data?.name === 'im_send_bubbles') {
+      try {
+        const parsed = typeof ev.data.arguments === 'string'
+          ? JSON.parse(ev.data.arguments)
+          : ev.data.arguments;
+        if (Array.isArray(parsed?.messages)) {
+          leadingBubbles += parsed.messages.length;
+        }
+      } catch {
+        // ignore malformed arguments
+      }
+      continue;
+    }
+
+    if (ev?.type === 'assistant/message') {
+      const content = ev.data?.message?.content;
+      if (Array.isArray(content)) {
+        const hasText = content.some((c) => c?.type === 'text' && typeof c.text === 'string' && c.text.trim());
+        if (hasText) hasFinalText = true;
+      }
+      continue;
+    }
+
+    if (ev?.type === 'turn/end') {
+      flushTurn();
+    }
+  }
+
+  if (completedCounts.length < streakLength) {
+    return { monotonous: false, repeatedCount: null, streak: 0 };
+  }
+
+  const recent = completedCounts.slice(-streakLength);
+  const first = recent[0];
+  if (first >= 2 && recent.every((n) => n === first)) {
+    return { monotonous: true, repeatedCount: first, streak: streakLength };
+  }
+  return { monotonous: false, repeatedCount: null, streak: 0 };
+}
+
 function stateFilePathFrom(baseConfig) {
   if (!baseConfig?.configFile) return null;
   return join(dirname(baseConfig.configFile), 'proactive-state.json');
@@ -1452,21 +1523,50 @@ export function createCompanionPlugin({
                 const quietNote = cfg.proactiveGuard.quietHoursEnabled
                   ? `（已自动避开 ${cfg.proactiveGuard.quietStart}～${cfg.proactiveGuard.quietEnd} 睡眠免打扰时段）`
                   : '';
-                lines.push(
-                  `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；每隔约 ${cooldownH} 小时可主动找他一次，若要定下一次主动提醒，建议选在北京时间 ${suggestedTimeStr} 左右${quietNote}。`,
-                );
+                const avoidRound = cfg.proactiveGuard.avoidRoundMinutes !== false;
+                const roundNote = avoidRound
+                  ? `（请直接照填零头时间 ${suggestedTimeStr}，严禁自行四舍五入成 :00 / :15 / :30 / :45 / :50 等整点或整五分）`
+                  : '';
+                const autoRemind = cfg.proactiveGuard.autoRemindWhenEmpty !== false;
+                const activeSchedules = autoRemind && sessionId
+                  ? readActiveSchedulesForSession(sessionId, scheduleFilePath)
+                  : null;
+                if (autoRemind && activeSchedules && activeSchedules.length === 0) {
+                  lines.push(
+                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；每隔约 ${cooldownH} 小时可主动找他一次。`,
+                  );
+                  lines.push(
+                    `【当前无待触发主动提醒】你手里目前有 0 个待触发的主动定时任务！为避免聊完冷场断链，请在本轮顺手调用 schedule_create 悄悄定一个北京时间 ${suggestedTimeStr} 的单次主动聊天提醒${quietNote}${roundNote}，也不要在聊天里提定时器的事。`,
+                  );
+                } else if (autoRemind && activeSchedules && activeSchedules.length > 0) {
+                  lines.push(
+                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；当前已有 ${activeSchedules.length} 个待触发定时提醒，无需重复创建主动聊天任务；后续新建主动提醒请参考北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
+                  );
+                } else {
+                  lines.push(
+                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；每隔约 ${cooldownH} 小时可主动找他一次，若要定下一次主动提醒，建议选在北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
+                  );
+                }
               }
             }
 
             const activeChannel = described?.channel ?? cfg.fallbackTarget.preferredChannel;
             if (cfg.multiBubble.enabled && channelAllowed(activeChannel, cfg.multiBubble.channels)) {
               lines.push(
-                `IM 分气泡发送已开启（硬性规范）：日常闲聊只要你想说 2～${cfg.multiBubble.maxBubblesPerTurn + 1} 句短话（如情绪转折、撒娇、顺口补一句），严禁用空行（\\n\\n）把多句话塞进同一个气泡里！必须先调用 im_send_bubbles 发出前面 1～${cfg.multiBubble.maxBubblesPerTurn} 句，再把最后一句作为本次正常回复输出（严禁重复 im_send_bubbles 已经发过的句子）。im_send_bubbles 属于打字发消息动作本身，不是“干活/查资料工具”，日常闲聊请照常使用；只有真的只说一句话、或回复长篇正事/代码/清单时才直接单气泡回复。`,
+                `IM 分气泡发送已开启：真人聊天节奏有长有短，请随语境自然变化条数——随口接一句或简短回应时直接发 1 条（不调 im_send_bubbles）；顺口补一句或轻转折时发 2 条（im_send_bubbles 发 1 句 + 正常回复 1 句）；聊开心、撒娇或吐槽时再发 3～${cfg.multiBubble.maxBubblesPerTurn + 1} 条（严禁机械地每轮都固定发 3 条！）。只要决定发多句短话，就必须用 im_send_bubbles 拆成独立气泡，严禁用空行（\\n\\n）把多句话塞进同一个气泡里，也不要重复 im_send_bubbles 已发过的句子；im_send_bubbles 属于正常打字动作，不是干活工具。`,
               );
               if (detectMultiBubbleDrift(assembly?.agent)) {
                 lines.push(
                   '【分气泡纠偏提醒】你上一条闲聊回复把多句短话用空行塞进了同一个气泡里！本轮及后续如果有多句短话要说，请务必改用 im_send_bubbles 拆成独立气泡连发，不要再在单气泡里用空行分段。',
                 );
+              }
+              if (cfg.multiBubble.antiMonotonyEnabled !== false) {
+                const monotony = detectBubbleCountMonotony(assembly?.agent);
+                if (monotony.monotonous) {
+                  lines.push(
+                    `【节奏防固化提醒】你最近连续 ${monotony.streak} 轮都固定发了 ${monotony.repeatedCount} 条气泡，听起来像固定模板！本轮请刻意换个条数——能一句话说完就直接只发 1 条（不调 im_send_bubbles），或只发 2 条（im_send_bubbles 发 1 句 + 收尾 1 句），像真人一样长短错落。`,
+                  );
+                }
               }
             }
 

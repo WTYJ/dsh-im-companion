@@ -22,6 +22,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     maxBubblesPerTurn: 3,
     maxTextLength: 500,
     channels: null, // null = all supported channels
+    antiMonotonyEnabled: true,
   }),
   typingDelay: Object.freeze({
     enabled: true,
@@ -48,6 +49,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     quietHoursEnabled: true,
     quietStart: '02:30',
     quietEnd: '11:30',
+    avoidRoundMinutes: true,
+    autoRemindWhenEmpty: true,
   }),
   fallbackTarget: Object.freeze({
     enabled: true,
@@ -143,6 +146,7 @@ export function normalizeConfig(raw = {}) {
       maxBubblesPerTurn: Math.floor(numOr(mb.maxBubblesPerTurn, DEFAULT_CONFIG.multiBubble.maxBubblesPerTurn, { min: 1, max: 10 })),
       maxTextLength: Math.floor(numOr(mb.maxTextLength, DEFAULT_CONFIG.multiBubble.maxTextLength, { min: 20, max: 4000 })),
       channels,
+      antiMonotonyEnabled: boolOr(mb.antiMonotonyEnabled, DEFAULT_CONFIG.multiBubble.antiMonotonyEnabled),
     },
     typingDelay: {
       enabled: boolOr(td.enabled, DEFAULT_CONFIG.typingDelay.enabled),
@@ -169,6 +173,8 @@ export function normalizeConfig(raw = {}) {
       quietHoursEnabled: boolOr(pg.quietHoursEnabled, DEFAULT_CONFIG.proactiveGuard.quietHoursEnabled),
       quietStart: timeStrOr(pg.quietStart, DEFAULT_CONFIG.proactiveGuard.quietStart),
       quietEnd: timeStrOr(pg.quietEnd, DEFAULT_CONFIG.proactiveGuard.quietEnd),
+      avoidRoundMinutes: boolOr(pg.avoidRoundMinutes, DEFAULT_CONFIG.proactiveGuard.avoidRoundMinutes),
+      autoRemindWhenEmpty: boolOr(pg.autoRemindWhenEmpty, DEFAULT_CONFIG.proactiveGuard.autoRemindWhenEmpty),
     },
     fallbackTarget: {
       enabled: boolOr(ft.enabled, DEFAULT_CONFIG.fallbackTarget.enabled),
@@ -296,14 +302,27 @@ export function isInQuietHours(ts, guardConfig) {
   return minuteOfDay >= startMin || minuteOfDay < endMin;
 }
 
+function avoidRoundMinute(ts, random = Math.random, { forwardOnly = false } = {}) {
+  const { minutes } = beijingDateParts(ts);
+  if (minutes % 5 !== 0) return ts;
+  const offsets = forwardOnly ? [1, 2, 3] : [-3, -2, -1, 1, 2, 3];
+  const idx = Math.min(offsets.length - 1, Math.max(0, Math.floor(random() * offsets.length)));
+  return ts + offsets[idx] * 60_000;
+}
+
 export function computeNextProactiveTimestamp(nowTs, guardConfig, random = Math.random) {
   const cooldownMin = guardConfig?.cooldownMinutes ?? 180;
   const jitterSpan = guardConfig?.jitterMinutes ?? 15;
   const jitterOffsetMin = Math.round((random() * 2 - 1) * jitterSpan);
+  const avoidRound = guardConfig?.avoidRoundMinutes !== false;
   let targetTs = nowTs + Math.max(5, cooldownMin + jitterOffsetMin) * 60_000;
 
   if (!isInQuietHours(targetTs, guardConfig)) {
-    return targetTs;
+    if (!avoidRound) return targetTs;
+    const adjusted = avoidRoundMinute(targetTs, random);
+    return isInQuietHours(adjusted, guardConfig)
+      ? avoidRoundMinute(targetTs, random, { forwardOnly: true })
+      : adjusted;
   }
 
   const endMin = parseHhMmToMinutes(guardConfig.quietEnd ?? '11:30') ?? (11 * 60 + 30);
@@ -314,5 +333,5 @@ export function computeNextProactiveTimestamp(nowTs, guardConfig, random = Math.
   }
   const wakeUpBufferMin = 10 + Math.round(random() * 25);
   targetTs += (deltaMinutes + wakeUpBufferMin) * 60_000;
-  return targetTs;
+  return avoidRound ? avoidRoundMinute(targetTs, random, { forwardOnly: true }) : targetTs;
 }

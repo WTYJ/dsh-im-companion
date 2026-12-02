@@ -8,6 +8,7 @@ import {
   applyFileGuard,
   createCompanionPlugin,
   createProactiveStateTracker,
+  detectBubbleCountMonotony,
   detectMultiBubbleDrift,
   installPreReplyPauseMiddleware,
   installSessionEventObserver,
@@ -1149,4 +1150,152 @@ test('plugin apply() never reads uninjected Cordis properties on root ctx before
   });
   assert.equal(injectedCallbacks.length, 1);
   assert.deepEqual(injectedCallbacks[0].deps, ['dshIm', 'tools', 'systemPrompt']);
+});
+
+test('non-round proactive timestamps, zero-schedule chain guard, and bubble monotony detector work together', () => {
+  // 1. computeNextProactiveTimestamp avoids multiples of 5 minutes (no :00/:15/:30/:45/:50)
+  const guard = {
+    enabled: true,
+    cooldownMinutes: 90,
+    jitterMinutes: 0,
+    quietHoursEnabled: true,
+    quietStart: '02:30',
+    quietEnd: '11:30',
+  };
+  // 13:00 Beijing + 90min = 14:30 (round!) -> must be nudged off multiple of 5
+  const baseTs = Date.parse('2026-12-02T05:00:00Z'); // 13:00 Beijing
+  for (const r of [0, 0.25, 0.5, 0.75, 0.99]) {
+    const nextTs = computeNextProactiveTimestamp(baseTs, guard, () => r);
+    const { minutes } = beijingDateParts(nextTs);
+    assert.notEqual(minutes % 5, 0, `Expected non-multiple-of-5 minute, got :${minutes}`);
+  }
+
+  // 2. detectBubbleCountMonotony triggers after 3 consecutive 3-bubble turns and clears when rhythm varies
+  const makeTurnEvents = (turnNum, leadingCount) => [
+    { type: 'turn/start', data: { turn: turnNum } },
+    ...(leadingCount > 0
+      ? [{
+          type: 'tool/call',
+          data: {
+            name: 'im_send_bubbles',
+            arguments: JSON.stringify({ messages: Array.from({ length: leadingCount }, (_, i) => `msg${i}`) }),
+          },
+        }]
+      : []),
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'final' }] } } },
+    { type: 'turn/end', data: { turn: turnNum } },
+  ];
+
+  const monotonousAgent = {
+    session: {
+      events: [
+        ...makeTurnEvents(1, 2), // 3 bubbles
+        ...makeTurnEvents(2, 2), // 3 bubbles
+        ...makeTurnEvents(3, 2), // 3 bubbles
+      ],
+    },
+  };
+  assert.deepEqual(detectBubbleCountMonotony(monotonousAgent), {
+    monotonous: true,
+    repeatedCount: 3,
+    streak: 3,
+  });
+
+  const variedAgent = {
+    session: {
+      events: [
+        ...makeTurnEvents(1, 2), // 3 bubbles
+        ...makeTurnEvents(2, 0), // 1 bubble
+        ...makeTurnEvents(3, 1), // 2 bubbles
+      ],
+    },
+  };
+  assert.equal(detectBubbleCountMonotony(variedAgent).monotonous, false);
+
+  // 3. Zero active schedules injects chain-guard prompt; having an active schedule suppresses it
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-im-chain-'));
+  try {
+    const schedPath = join(dir, 'schedule.json');
+    writeFileSync(schedPath, JSON.stringify({ tables: { tasks: {} } }), 'utf8');
+
+    const prompts = [];
+    const plugin = createCompanionPlugin({
+      nowFn: () => baseTs,
+      random: () => 0.5,
+      scheduleFilePath: schedPath,
+      keepAwakeFactory: () => ({
+        apply: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+        stop: () => {},
+        getStatus: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+      }),
+    });
+    plugin.apply(
+      {
+        dshIm: {
+          describeConversationSync: () => ({ botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' }),
+        },
+        tools: { register() {} },
+        systemPrompt: { context(p) { prompts.push(p); } },
+      },
+      { configFile: false, proactiveGuard: { enabled: true, cooldownMinutes: 90, jitterMinutes: 0 } },
+    );
+
+    const pZero = prompts[0].text({ agent: { session: { id: 'sess-chain', events: monotonousAgent.session.events } } });
+    assert.match(pZero, /当前无待触发主动提醒/);
+    assert.match(pZero, /节奏防固化提醒/);
+    assert.match(pZero, /严禁自行四舍五入/);
+
+    // Now add an active schedule for sess-chain -> chain-guard disappears
+    writeFileSync(
+      schedPath,
+      JSON.stringify({
+        tables: {
+          tasks: {
+            t1: { status: 'active', target: { sessionId: 'sess-chain' }, record: { id: 't1', title: '主动聊天' } },
+          },
+        },
+      }),
+      'utf8',
+    );
+    const pHas = prompts[0].text({ agent: { session: { id: 'sess-chain', events: variedAgent.session.events } } });
+    assert.doesNotMatch(pHas, /当前无待触发主动提醒/);
+    assert.match(pHas, /当前已有 1 个待触发定时提醒/);
+    assert.doesNotMatch(pHas, /节奏防固化提醒/);
+
+    // 4. Verify all 3 new switches can be independently disabled
+    const noRoundTs = computeNextProactiveTimestamp(baseTs, { ...guard, avoidRoundMinutes: false }, () => 0.5);
+    assert.equal(beijingDateParts(noRoundTs).formatted, '14:30');
+
+    const promptsOff = [];
+    const pluginOff = createCompanionPlugin({
+      nowFn: () => baseTs,
+      random: () => 0.5,
+      scheduleFilePath: join(dir, 'empty-sched.json'),
+      keepAwakeFactory: () => ({
+        apply: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+        stop: () => {},
+        getStatus: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+      }),
+    });
+    pluginOff.apply(
+      {
+        dshIm: {
+          describeConversationSync: () => ({ botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' }),
+        },
+        tools: { register() {} },
+        systemPrompt: { context(p) { promptsOff.push(p); } },
+      },
+      {
+        configFile: false,
+        multiBubble: { enabled: true, antiMonotonyEnabled: false },
+        proactiveGuard: { enabled: true, cooldownMinutes: 120, jitterMinutes: 0, avoidRoundMinutes: false, autoRemindWhenEmpty: false },
+      },
+    );
+    const pOff = promptsOff[0].text({ agent: { session: { id: 'sess-off', events: monotonousAgent.session.events } } });
+    assert.doesNotMatch(pOff, /当前无待触发主动提醒/);
+    assert.doesNotMatch(pOff, /节奏防固化提醒/);
+    assert.doesNotMatch(pOff, /严禁自行四舍五入/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

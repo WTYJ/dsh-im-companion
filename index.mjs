@@ -908,7 +908,7 @@ export function createCompanionPlugin({
       const turnBubbleCounts = new Map();
       const turnSentTexts = new Map();
       const sessionBindingCache = new Map();
-      let activeDshIm = ctx?.dshIm ?? null;
+      let activeDshIm = null;
       let lastBubbleTrace = null;
       const proactiveTracker = createProactiveStateTracker({
         stateFile: stateFilePathFrom(baseConfig),
@@ -973,10 +973,10 @@ export function createCompanionPlugin({
 
       // 3. Mount Agent tools & systemPrompt when `dshIm`, `tools`, `systemPrompt` are ready
       const installAgentCapabilities = (toolCtx) => {
-        const dshIm = toolCtx?.dshIm ?? ctx?.dshIm;
+        const dshIm = toolCtx?.dshIm ?? null;
         if (dshIm) activeDshIm = dshIm;
-        const tools = toolCtx?.tools ?? ctx?.tools;
-        const systemPrompt = toolCtx?.systemPrompt ?? ctx?.systemPrompt;
+        const tools = toolCtx?.tools ?? null;
+        const systemPrompt = toolCtx?.systemPrompt ?? null;
         if (!dshIm || typeof tools?.register !== 'function' || typeof systemPrompt?.context !== 'function') {
           return;
         }

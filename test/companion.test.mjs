@@ -1115,3 +1115,38 @@ test('non-IM desktop sessions are completely isolated from fileGuard, prompt inj
     rmSync(botDir, { recursive: true, force: true });
   }
 });
+
+test('plugin apply() never reads uninjected Cordis properties on root ctx before ctx.inject', () => {
+  const injectedCallbacks = [];
+  const rawRoot = {
+    logger: () => ({ info() {}, warn() {}, error() {} }),
+    webServer: { register: () => () => {} },
+    on: () => () => {},
+    effect: () => () => {},
+    inject(deps, cb) {
+      injectedCallbacks.push({ deps, cb });
+    },
+  };
+  const strictRootCtx = new Proxy(rawRoot, {
+    get(target, prop) {
+      if (['dshIm', 'tools', 'systemPrompt'].includes(String(prop))) {
+        throw new Error(`cannot get property "${String(prop)}" without inject`);
+      }
+      return target[prop];
+    },
+  });
+
+  const plugin = createCompanionPlugin({
+    keepAwakeFactory: () => ({
+      apply: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+      stop: () => {},
+      getStatus: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+    }),
+  });
+
+  assert.doesNotThrow(() => {
+    plugin.apply(strictRootCtx, { configFile: false, fileGuard: { enabled: false } });
+  });
+  assert.equal(injectedCallbacks.length, 1);
+  assert.deepEqual(injectedCallbacks[0].deps, ['dshIm', 'tools', 'systemPrompt']);
+});

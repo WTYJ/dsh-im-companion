@@ -28,6 +28,7 @@ import {
 import { draftTargetFromConversation } from '../route.mjs';
 import { buildKeepAwakeCommand, buildSleepDisplayCommand, createKeepAwakeManager } from '../keep-awake.mjs';
 import { parseImportantDatesMarkdown, resolveNextLunarOccurrence, scanImportantDates } from '../lunar.mjs';
+import { buildQqFaceHint, extractQqFaceNames } from '../qq-face.mjs';
 
 function makeMockCtx({ described = null } = {}) {
   const tools = new Map();
@@ -1298,4 +1299,90 @@ test('non-round proactive timestamps, zero-schedule chain guard, and bubble mono
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('qqFaceHint injects on-demand semantic context for QQ faces, respects switch, and stays silent on desktop', () => {
+  // 1. Unit tests for extraction & glossary
+  assert.deepEqual(extractQqFaceNames('哈哈【表情: 吃糖】【表情: 狗头】【表情: 吃糖】'), ['吃糖', '狗头']);
+  assert.equal(buildQqFaceHint('今天天气真不错'), null);
+
+  const hint = buildQqFaceHint('没事呀【表情: 吃糖】【表情: 未知冷门表情】');
+  assert.match(hint, /QQ 表情语境提示/);
+  assert.match(hint, /不是真的在吃糖/);
+  assert.match(hint, /未知冷门表情/);
+
+  // 2. End-to-end prompt injection (including Step-1 inbox spliced message before user/message is logged)
+  const prompts = [];
+  const plugin = createCompanionPlugin({
+    keepAwakeFactory: () => ({
+      apply: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+      stop: () => {},
+      getStatus: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+    }),
+  });
+  plugin.apply(
+    {
+      dshIm: {
+        describeConversationSync: (sid) => (sid === 'qq-s1' ? { botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' } : null),
+      },
+      tools: { register() {} },
+      systemPrompt: { context(p) { prompts.push(p); } },
+    },
+    { configFile: false, qqFaceHint: { enabled: true } },
+  );
+
+  // Step 1 in DSH: previous turn ended, new user message with face is in agent/inbox/spliced
+  const step1Events = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'user/message', data: { content: [{ type: 'text', text: '【表情: 呲牙】' }], source: { kind: 'user' } } },
+    { type: 'turn/end', data: { turn: 1 } },
+    {
+      type: 'agent/inbox/spliced',
+      data: {
+        inserted: [{ content: [{ type: 'text', text: '好呀【表情: 吃糖】' }], source: { kind: 'user', rpcId: 'qq-99' } }],
+      },
+    },
+    { type: 'turn/start', data: { turn: 2 } },
+  ];
+  const imWithFace = prompts[0].text({ agent: { session: { id: 'qq-s1', events: step1Events } } });
+  assert.match(imWithFace, /QQ 表情语境提示/);
+  assert.match(imWithFace, /吃糖/);
+  assert.doesNotMatch(imWithFace, /呲牙/); // Previous turn's face must NOT leak!
+
+  // Normal IM turn without any face tag -> 0 face hint lines
+  const plainTurnEvents = [
+    ...step1Events,
+    { type: 'turn/end', data: { turn: 2 } },
+    {
+      type: 'agent/inbox/spliced',
+      data: { inserted: [{ content: [{ type: 'text', text: '今晚吃什么' }], source: { kind: 'user', rpcId: 'qq-100' } }] },
+    },
+  ];
+  const imPlain = prompts[0].text({ agent: { session: { id: 'qq-s1', events: plainTurnEvents } } });
+  assert.doesNotMatch(imPlain, /QQ 表情语境提示/);
+
+  // Non-IM desktop session even with face text -> strictly silent!
+  const desktopOut = prompts[0].text({
+    agent: {
+      workspace: '/tmp/normal-coding-project',
+      session: {
+        id: 'desktop-1',
+        events: [{ type: 'user/message', data: { content: [{ type: 'text', text: '测试【表情: 吃糖】' }], source: { kind: 'user' } } }],
+      },
+    },
+  });
+  assert.equal(desktopOut, '');
+
+  // Disabled switch suppresses hint even on IM turn
+  const promptsOff = [];
+  plugin.apply(
+    {
+      dshIm: { describeConversationSync: () => ({ botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' }) },
+      tools: { register() {} },
+      systemPrompt: { context(p) { promptsOff.push(p); } },
+    },
+    { configFile: false, qqFaceHint: { enabled: false } },
+  );
+  const imOff = promptsOff[0].text({ agent: { session: { id: 'qq-s1', events: step1Events } } });
+  assert.doesNotMatch(imOff, /QQ 表情语境提示/);
 });

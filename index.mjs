@@ -14,6 +14,7 @@ import {
 import { draftTargetFromConversation } from './route.mjs';
 import { createKeepAwakeManager } from './keep-awake.mjs';
 import { scanImportantDates } from './lunar.mjs';
+import { buildQqFaceHint } from './qq-face.mjs';
 
 export const name = 'dsh-im-companion';
 export const inject = ['webServer'];
@@ -45,6 +46,51 @@ function isImMessageSource(source) {
   if (!source || typeof source !== 'object') return false;
   if (source.kind === 'plugin:dsh-im') return true;
   return typeof source.rpcId === 'string' && IM_RPC_PREFIX_RE.test(source.rpcId);
+}
+
+function extractContentText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((c) => c?.type === 'text' && typeof c.text === 'string')
+    .map((c) => c.text)
+    .join('\n');
+}
+
+export function latestUserMessageTextOf(agent) {
+  const events = snapshotEventsOf(agent);
+  if (events.length === 0) return '';
+
+  let lastEndIdx = -1;
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (events[i]?.type === 'turn/end') {
+      lastEndIdx = i;
+      break;
+    }
+  }
+
+  const parts = [];
+  for (let i = lastEndIdx + 1; i < events.length; i += 1) {
+    const ev = events[i];
+    if (ev?.type === 'user/message') {
+      const src = ev.data?.source;
+      if (src?.kind === 'user' || src === undefined) {
+        const text = extractContentText(ev.data?.content ?? ev.data?.message?.content);
+        if (text) parts.push(text);
+      }
+      continue;
+    }
+    if (ev?.type === 'agent/inbox/spliced' && Array.isArray(ev.data?.inserted)) {
+      for (const msg of ev.data.inserted) {
+        const src = msg?.source;
+        if (src?.kind === 'user' || src === undefined) {
+          const text = extractContentText(msg?.content);
+          if (text) parts.push(text);
+        }
+      }
+    }
+  }
+  return parts.join('\n');
 }
 
 function hasImSignalInAgent(agent) {
@@ -536,6 +582,7 @@ export function saveLiveConfig(baseConfig, patch = {}) {
     multiBubble: { ...current.multiBubble, ...(patch?.multiBubble ?? {}) },
     typingDelay: { ...current.typingDelay, ...(patch?.typingDelay ?? {}) },
     sticker: { ...current.sticker, ...(patch?.sticker ?? {}) },
+    qqFaceHint: { ...current.qqFaceHint, ...(patch?.qqFaceHint ?? {}) },
     proactiveGuard: { ...current.proactiveGuard, ...(patch?.proactiveGuard ?? {}) },
     fallbackTarget: { ...current.fallbackTarget, ...(patch?.fallbackTarget ?? {}) },
     fileGuard: { ...current.fileGuard, ...(patch?.fileGuard ?? {}) },
@@ -551,6 +598,7 @@ export function saveLiveConfig(baseConfig, patch = {}) {
       multiBubble: next.multiBubble,
       typingDelay: next.typingDelay,
       sticker: next.sticker,
+      qqFaceHint: next.qqFaceHint,
       proactiveGuard: next.proactiveGuard,
       fallbackTarget: next.fallbackTarget,
       fileGuard: next.fileGuard,
@@ -1089,8 +1137,8 @@ export function createCompanionPlugin({
         const sendBubblesTool = Object.freeze({
           name: 'im_send_bubbles',
           description:
-            'Send 1 to 3 leading short chat bubbles to the current IM conversation with optional humanized typing delay. '
-            + 'Use this only when a reply naturally splits into multiple short messages; always leave the final sentence for your normal assistant reply so nothing is duplicated.',
+            'Send leading short chat bubbles (up to the configured per-turn cap) to the current IM conversation with optional humanized typing delay. '
+            + 'Use this when a reply naturally splits into multiple short messages; always leave the final sentence for your normal assistant reply so nothing is duplicated.',
           parameters: {
             type: 'object',
             additionalProperties: false,
@@ -1099,7 +1147,7 @@ export function createCompanionPlugin({
                 type: 'array',
                 description: 'Ordered short text bubbles to send BEFORE your final reply.',
                 minItems: 1,
-                maxItems: 4,
+                maxItems: 10,
                 items: {
                   type: 'string',
                   minLength: 1,
@@ -1576,6 +1624,13 @@ export function createCompanionPlugin({
                 lines.push(
                   `IM 表情包已开启：情绪到位时偶尔可调用 im_list_stickers 查看「${cfg.sticker.dirName}/」里的图，选一张最贴合语境的通过 dsh_im_return_file 发送；每次最多发一张，发完照常说话，不要连着甩图。`,
                 );
+              }
+            }
+
+            if (cfg.qqFaceHint?.enabled !== false) {
+              const faceHint = buildQqFaceHint(latestUserMessageTextOf(assembly?.agent));
+              if (faceHint) {
+                lines.push(faceHint);
               }
             }
 

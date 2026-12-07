@@ -41,6 +41,9 @@ export const DEFAULT_CONFIG = Object.freeze({
     enabled: true,
     dirName: '表情',
   }),
+  qqFaceHint: Object.freeze({
+    enabled: true,
+  }),
   proactiveGuard: Object.freeze({
     enabled: true,
     maxUnreplied: 3,
@@ -109,6 +112,7 @@ export function normalizeConfig(raw = {}) {
   const mb = mergeSection(DEFAULT_CONFIG.multiBubble, src.multiBubble);
   const td = mergeSection(DEFAULT_CONFIG.typingDelay, src.typingDelay);
   const st = mergeSection(DEFAULT_CONFIG.sticker, src.sticker);
+  const qfh = mergeSection(DEFAULT_CONFIG.qqFaceHint, src.qqFaceHint);
   const pg = mergeSection(DEFAULT_CONFIG.proactiveGuard, src.proactiveGuard);
   const ft = mergeSection(DEFAULT_CONFIG.fallbackTarget, src.fallbackTarget);
   const fg = mergeSection(DEFAULT_CONFIG.fileGuard, src.fileGuard);
@@ -164,6 +168,9 @@ export function normalizeConfig(raw = {}) {
     sticker: {
       enabled: boolOr(st.enabled, DEFAULT_CONFIG.sticker.enabled),
       dirName: typeof st.dirName === 'string' && st.dirName.trim() ? st.dirName.trim() : DEFAULT_CONFIG.sticker.dirName,
+    },
+    qqFaceHint: {
+      enabled: boolOr(qfh.enabled, DEFAULT_CONFIG.qqFaceHint.enabled),
     },
     proactiveGuard: {
       enabled: boolOr(pg.enabled, DEFAULT_CONFIG.proactiveGuard.enabled),
@@ -222,6 +229,7 @@ export function resolveLiveConfig(baseConfig) {
       multiBubble: mergeSection(baseConfig.multiBubble, raw.multiBubble),
       typingDelay: mergeSection(baseConfig.typingDelay, raw.typingDelay),
       sticker: mergeSection(baseConfig.sticker, raw.sticker),
+      qqFaceHint: mergeSection(baseConfig.qqFaceHint, raw.qqFaceHint),
       proactiveGuard: mergeSection(baseConfig.proactiveGuard, raw.proactiveGuard),
       fallbackTarget: mergeSection(baseConfig.fallbackTarget, raw.fallbackTarget),
       fileGuard: mergeSection(baseConfig.fileGuard, raw.fileGuard),

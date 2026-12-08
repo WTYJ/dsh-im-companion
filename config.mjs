@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url));
@@ -133,7 +133,8 @@ export function normalizeConfig(raw = {}) {
     ? fg.workspaceDirs.map((d) => String(d ?? '').trim()).filter(Boolean)
     : [...DEFAULT_CONFIG.fileGuard.workspaceDirs];
   const protectedFiles = Array.isArray(fg.protectedFiles)
-    ? fg.protectedFiles.map((f) => String(f ?? '').trim()).filter(Boolean)
+    ? fg.protectedFiles.filter((f) => typeof f === 'string').map((f) => f.trim())
+      .filter((f) => f && !isAbsolute(f) && !f.split(/[\\/]/).includes('..') && !/[\u0000-\u001f]/u.test(f))
     : [...DEFAULT_CONFIG.fileGuard.protectedFiles];
 
   const resolvedConfigFile = src.configFile === false
@@ -285,10 +286,9 @@ export function parseHhMmToMinutes(hhmm) {
 }
 
 export function beijingDateParts(ts) {
-  const d = new Date(ts);
-  const utc8 = new Date(d.getTime() + (d.getTimezoneOffset() + 480) * 60_000);
-  const hours = utc8.getHours();
-  const minutes = utc8.getMinutes();
+  const utc8 = new Date(new Date(ts).getTime() + 480 * 60_000);
+  const hours = utc8.getUTCHours();
+  const minutes = utc8.getUTCMinutes();
   return {
     utc8,
     hours,
@@ -310,36 +310,27 @@ export function isInQuietHours(ts, guardConfig) {
   return minuteOfDay >= startMin || minuteOfDay < endMin;
 }
 
-function avoidRoundMinute(ts, random = Math.random, { forwardOnly = false } = {}) {
+function avoidRoundMinute(ts, earliestTs, guardConfig, random) {
   const { minutes } = beijingDateParts(ts);
   if (minutes % 5 !== 0) return ts;
-  const offsets = forwardOnly ? [1, 2, 3] : [-3, -2, -1, 1, 2, 3];
-  const idx = Math.min(offsets.length - 1, Math.max(0, Math.floor(random() * offsets.length)));
-  return ts + offsets[idx] * 60_000;
+  const candidates = [-3, -2, -1, 1, 2, 3].map((offset) => ts + offset * 60_000)
+    .filter((time) => time >= earliestTs && !isInQuietHours(time, guardConfig));
+  const idx = Math.min(candidates.length - 1, Math.floor(random() * candidates.length));
+  return candidates[idx] ?? ts;
 }
 
 export function computeNextProactiveTimestamp(nowTs, guardConfig, random = Math.random) {
   const cooldownMin = guardConfig?.cooldownMinutes ?? 180;
   const jitterSpan = guardConfig?.jitterMinutes ?? 15;
-  const jitterOffsetMin = Math.round((random() * 2 - 1) * jitterSpan);
-  const avoidRound = guardConfig?.avoidRoundMinutes !== false;
-  let targetTs = nowTs + Math.max(5, cooldownMin + jitterOffsetMin) * 60_000;
-
-  if (!isInQuietHours(targetTs, guardConfig)) {
-    if (!avoidRound) return targetTs;
-    const adjusted = avoidRoundMinute(targetTs, random);
-    return isInQuietHours(adjusted, guardConfig)
-      ? avoidRoundMinute(targetTs, random, { forwardOnly: true })
-      : adjusted;
+  const earliestTs = nowTs + Math.max(5, cooldownMin) * 60_000;
+  let targetTs = earliestTs + Math.round(random() * jitterSpan) * 60_000;
+  if (isInQuietHours(targetTs, guardConfig)) {
+    const endMin = parseHhMmToMinutes(guardConfig.quietEnd ?? '11:30');
+    const { minuteOfDay } = beijingDateParts(targetTs);
+    const deltaMinutes = (endMin - minuteOfDay + 24 * 60) % (24 * 60);
+    targetTs += deltaMinutes * 60_000;
+    const bufferedTs = targetTs + (10 + Math.round(random() * 25)) * 60_000;
+    if (!isInQuietHours(bufferedTs, guardConfig)) targetTs = bufferedTs;
   }
-
-  const endMin = parseHhMmToMinutes(guardConfig.quietEnd ?? '11:30') ?? (11 * 60 + 30);
-  const { minuteOfDay } = beijingDateParts(targetTs);
-  let deltaMinutes = endMin - minuteOfDay;
-  if (deltaMinutes <= 0) {
-    deltaMinutes += 24 * 60;
-  }
-  const wakeUpBufferMin = 10 + Math.round(random() * 25);
-  targetTs += (deltaMinutes + wakeUpBufferMin) * 60_000;
-  return avoidRound ? avoidRoundMinute(targetTs, random, { forwardOnly: true }) : targetTs;
+  return guardConfig?.avoidRoundMinutes === false ? targetTs : avoidRoundMinute(targetTs, earliestTs, guardConfig, random);
 }

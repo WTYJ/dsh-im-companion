@@ -1,13 +1,15 @@
-import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import {
+  closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync,
+  openSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   beijingDateParts,
   computeNextProactiveTimestamp,
   computePreReplyPauseMs,
   computeTailPauseMs,
   computeTypingDelayMs,
-  isInQuietHours,
   normalizeConfig,
   resolveLiveConfig,
 } from './config.mjs';
@@ -15,6 +17,10 @@ import { draftTargetFromConversation } from './route.mjs';
 import { createKeepAwakeManager } from './keep-awake.mjs';
 import { scanImportantDates } from './lunar.mjs';
 import { buildQqFaceHint } from './qq-face.mjs';
+import {
+  createProactiveStateTracker, isManagedProactiveMessage, PROACTIVE_MARKER,
+  proactiveScope, withoutManagedProactiveMessages,
+} from './proactive.mjs';
 
 export const name = 'dsh-im-companion';
 export const inject = ['webServer'];
@@ -40,7 +46,10 @@ const PKG_META = (() => {
 })();
 
 const STICKER_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
-const IM_RPC_PREFIX_RE = /^(qq|feishu|wechat|wecom|telegram|matrix|discord|slack|dingtalk)-/i;
+const DEFINITE_SEND_FAILURES = new Set([
+  'bad-request', 'unknown-bot', 'unknown-target', 'bot-not-connected', 'invalid-target', 'target-rejected',
+]);
+const IM_RPC_PREFIX_RE = /^(qq|feishu|weixin|wechat|wecom|telegram|matrix|discord|slack|dingtalk|whatsapp|imessage|email)-/i;
 
 function isImMessageSource(source) {
   if (!source || typeof source !== 'object') return false;
@@ -57,52 +66,40 @@ function extractContentText(content) {
     .join('\n');
 }
 
-export function latestUserMessageTextOf(agent) {
-  const events = snapshotEventsOf(agent);
-  if (events.length === 0) return '';
-
-  let lastEndIdx = -1;
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    if (events[i]?.type === 'turn/end') {
-      lastEndIdx = i;
-      break;
-    }
-  }
-
-  const parts = [];
-  for (let i = lastEndIdx + 1; i < events.length; i += 1) {
-    const ev = events[i];
-    if (ev?.type === 'user/message') {
-      const src = ev.data?.source;
-      if (src?.kind === 'user' || src === undefined) {
-        const text = extractContentText(ev.data?.content ?? ev.data?.message?.content);
-        if (text) parts.push(text);
-      }
-      continue;
-    }
-    if (ev?.type === 'agent/inbox/spliced' && Array.isArray(ev.data?.inserted)) {
-      for (const msg of ev.data.inserted) {
-        const src = msg?.source;
-        if (src?.kind === 'user' || src === undefined) {
-          const text = extractContentText(msg?.content);
-          if (text) parts.push(text);
-        }
-      }
-    }
-  }
-  return parts.join('\n');
+function isUserMessageSource(source) {
+  return source === undefined || (source?.kind === 'user' && source.form !== 'notice');
 }
 
-function hasImSignalInAgent(agent) {
+function currentTurnMessages(agent, claimed) {
   const events = snapshotEventsOf(agent);
-  const start = Math.max(0, events.length - 40);
-  for (let i = events.length - 1; i >= start; i -= 1) {
-    const ev = events[i];
-    if (ev?.type === 'user/message' && isImMessageSource(ev.data?.source)) {
-      return true;
+  const start = events.findLastIndex((ev) => ev?.type === 'turn/start');
+  const end = events.findLastIndex((ev) => ev?.type === 'turn/end');
+  const previousStart = start > end ? events.slice(end + 1, start).findLastIndex((ev) => ev?.type === 'turn/start') : -1;
+  const recent = events.slice(previousStart < 0 ? end + 1 : start + 1);
+  const admitted = recent.filter((ev) => ev?.type === 'user/message' && (!ev.surfaceOp || ev.surfaceOp === 'append'))
+    .map((ev) => ({ source: ev.data?.source, content: ev.data?.content ?? ev.data?.message?.content }));
+  if (start > end && claimed?.turn === events[start].data?.turn && claimed.messages.length > 0) {
+    return [...admitted, ...claimed.messages];
+  }
+  if (admitted.length > 0 || agent?.inbox) return admitted;
+
+  const nextTurn = [];
+  const nextStep = [];
+  for (const ev of recent) {
+    const change = ev?.data;
+    if (ev?.type === 'agent/inbox/spliced' && Array.isArray(change?.inserted)) {
+      const queue = change.target === 'next-step' ? nextStep : nextTurn;
+      queue.splice(change.start ?? queue.length, change.removedCount ?? 0, ...change.inserted);
     }
   }
-  return false;
+  return [...nextStep, ...nextTurn.slice(0, 1)];
+}
+
+export function latestUserMessageTextOf(agent, claimed) {
+  return currentTurnMessages(agent, claimed)
+    .filter((msg) => isUserMessageSource(msg?.source))
+    .map((msg) => extractContentText(msg?.content))
+    .filter(Boolean).join('\n');
 }
 
 function normalizePathKey(dirPath) {
@@ -165,31 +162,14 @@ function currentTurnOf(agent) {
   return turn;
 }
 
-export function classifyCurrentTurn(agent) {
-  const events = snapshotEventsOf(agent);
-  if (events.length === 0) return 'user';
-  let lastTurnStartIdx = -1;
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    if (events[i]?.type === 'turn/start') {
-      lastTurnStartIdx = i;
-      break;
-    }
-  }
-  const slice = lastTurnStartIdx >= 0 ? events.slice(lastTurnStartIdx + 1) : events;
-  let sawScheduleOrNotice = false;
-  let sawRealUser = false;
-  for (const ev of slice) {
-    if (ev?.type !== 'user/message') continue;
-    const src = ev.data?.source;
-    if (src?.kind === 'schedule' || src?.form === 'notice') {
-      sawScheduleOrNotice = true;
-    } else if (src?.kind === 'user' || src === undefined) {
-      sawRealUser = true;
-    }
-  }
-  if (sawRealUser) return 'user';
-  if (sawScheduleOrNotice) return 'proactive';
-  return 'user';
+function isScheduledTurn(messages) {
+  const scheduled = messages.filter((msg) => msg?.source?.kind === 'schedule');
+  return scheduled.length > 0 && scheduled.every(isManagedProactiveMessage)
+    && !messages.some((msg) => isUserMessageSource(msg?.source));
+}
+
+export function classifyCurrentTurn(agent, claimed) {
+  return isScheduledTurn(currentTurnMessages(agent, claimed)) ? 'proactive' : 'user';
 }
 
 /**
@@ -234,14 +214,16 @@ export function detectBubbleCountMonotony(agent, { streakLength = 3 } = {}) {
   let inTurn = false;
   let leadingBubbles = 0;
   let hasFinalText = false;
+  const bubbleCalls = new Set();
 
-  const flushTurn = () => {
-    if (inTurn && hasFinalText) {
+  const flushTurn = (completed = false) => {
+    if (inTurn && completed && hasFinalText) {
       completedCounts.push(leadingBubbles + 1);
     }
     inTurn = false;
     leadingBubbles = 0;
     hasFinalText = false;
+    bubbleCalls.clear();
   };
 
   for (const ev of events) {
@@ -252,21 +234,22 @@ export function detectBubbleCountMonotony(agent, { streakLength = 3 } = {}) {
     }
     if (!inTurn) continue;
 
-    if (ev?.type === 'tool/call' && ev.data?.name === 'im_send_bubbles') {
-      try {
-        const parsed = typeof ev.data.arguments === 'string'
-          ? JSON.parse(ev.data.arguments)
-          : ev.data.arguments;
-        if (Array.isArray(parsed?.messages)) {
-          leadingBubbles += parsed.messages.length;
-        }
-      } catch {
-        // ignore malformed arguments
+    if (ev?.type === 'tool/call') {
+      hasFinalText = false;
+      if (ev.data?.name === 'im_send_bubbles' && ev.data.callId) bubbleCalls.add(ev.data.callId);
+      continue;
+    }
+    if (ev?.type === 'tool/result' && (!ev.surfaceOp || ev.surfaceOp === 'append')) {
+      const message = ev.data?.message;
+      const callId = message?.toolCallId ?? message?.source?.callId;
+      const count = ev.data?.meta?.sentCount;
+      if (bubbleCalls.delete(callId) && !message?.isError && Number.isSafeInteger(count) && count >= 0) {
+        leadingBubbles += count;
       }
       continue;
     }
 
-    if (ev?.type === 'assistant/message') {
+    if (ev?.type === 'assistant/message' && !ev.data?.interrupted) {
       const content = ev.data?.message?.content;
       if (Array.isArray(content)) {
         const hasText = content.some((c) => c?.type === 'text' && typeof c.text === 'string' && c.text.trim());
@@ -276,7 +259,7 @@ export function detectBubbleCountMonotony(agent, { streakLength = 3 } = {}) {
     }
 
     if (ev?.type === 'turn/end') {
-      flushTurn();
+      flushTurn((ev.data?.reason?.kind ?? ev.data?.reason) === 'completed');
     }
   }
 
@@ -297,140 +280,88 @@ function stateFilePathFrom(baseConfig) {
   return join(dirname(baseConfig.configFile), 'proactive-state.json');
 }
 
-export function createProactiveStateTracker({ stateFile = null, nowFn = Date.now } = {}) {
-  let state = {
-    unrepliedCount: 0,
-    lastProactiveAt: null,
-    lastUserReplyAt: null,
-    lastCountedTurnKey: null,
-  };
+export { createProactiveStateTracker };
 
-  if (stateFile) {
-    try {
-      const loaded = JSON.parse(readFileSync(stateFile, 'utf8'));
-      if (loaded && typeof loaded === 'object') {
-        state = {
-          unrepliedCount: Number.isInteger(loaded.unrepliedCount) && loaded.unrepliedCount >= 0 ? loaded.unrepliedCount : 0,
-          lastProactiveAt: Number.isFinite(loaded.lastProactiveAt) ? loaded.lastProactiveAt : null,
-          lastUserReplyAt: Number.isFinite(loaded.lastUserReplyAt) ? loaded.lastUserReplyAt : null,
-          lastCountedTurnKey: typeof loaded.lastCountedTurnKey === 'string' ? loaded.lastCountedTurnKey : null,
-        };
-      }
-    } catch {
-      // start fresh
-    }
+function withProtectedFile(path, update) {
+  if (realpathSync(path) !== path || !lstatSync(path).isFile()) return false;
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const info = fstatSync(fd, { bigint: true });
+    const named = lstatSync(path, { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n || info.dev !== named.dev || info.ino !== named.ino
+      || realpathSync(path) !== path) return false;
+    return update(fd, info);
+  } finally {
+    closeSync(fd);
   }
+}
 
-  const persist = () => {
-    if (!stateFile) return;
-    try {
-      mkdirSync(dirname(stateFile), { recursive: true });
-      writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-    } catch {
-      // ignore write errors
+function createFileGuard() {
+  const changed = new Map();
+
+  return (cfg, boundDirs = []) => {
+    const wanted = new Set();
+    if (cfg?.enabled) {
+      const dirs = new Set([...(cfg.workspaceDirs ?? []), join(homedir(), '.dsh', 'im'), ...boundDirs]);
+      for (const dir of dirs) {
+        if (!dir) continue;
+        let root;
+        try {
+          if (!lstatSync(dir).isDirectory()) continue;
+          root = realpathSync(dir);
+        } catch {
+          continue;
+        }
+        for (const name of cfg.protectedFiles ?? ['AGENTS.md', '关于他.md']) {
+          if (typeof name !== 'string' || !name || isAbsolute(name)) continue;
+          const path = resolve(root, name);
+          const child = relative(root, path);
+          if (child && child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child)) wanted.add(path);
+        }
+      }
     }
-  };
 
-  return {
-    getState() {
-      return { ...state };
-    },
-    reset() {
-      state = {
-        unrepliedCount: 0,
-        lastProactiveAt: null,
-        lastUserReplyAt: nowFn(),
-        lastCountedTurnKey: null,
-      };
-      persist();
-      return { ...state };
-    },
-    onUserTurn() {
-      if (state.unrepliedCount !== 0) {
-        state.unrepliedCount = 0;
-        state.lastUserReplyAt = nowFn();
-        persist();
-      } else {
-        state.lastUserReplyAt = nowFn();
+    let lockedCount = 0;
+    let unlockedCount = 0;
+    for (const [path, record] of changed) {
+      if (wanted.has(path)) continue;
+      try {
+        const restored = withProtectedFile(path, (fd, info) => {
+          const mode = Number(info.mode & 0o7777n);
+          if (info.dev !== record.dev || info.ino !== record.ino || mode !== record.lockedMode) return false;
+          fchmodSync(fd, record.mode);
+          return true;
+        });
+        if (restored) unlockedCount += 1;
+        changed.delete(path);
+      } catch (err) {
+        if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') changed.delete(path);
       }
-    },
-    checkOrCommitProactive(turnKey, guardConfig, { commit = false } = {}) {
-      if (!guardConfig?.enabled) {
-        return { allowed: true, reason: null, state: { ...state } };
-      }
-      const now = nowFn();
-      const alreadyCountedThisTurn = turnKey && state.lastCountedTurnKey === turnKey;
+    }
 
-      if (!alreadyCountedThisTurn) {
-        if (isInQuietHours(now, guardConfig)) {
-          return {
-            allowed: false,
-            reason: `quiet hours active (${guardConfig.quietStart ?? '02:30'}~${guardConfig.quietEnd ?? '11:30'})`,
-            state: { ...state },
-          };
-        }
-        if (state.unrepliedCount >= guardConfig.maxUnreplied) {
-          return {
-            allowed: false,
-            reason: `unreplied limit reached (${state.unrepliedCount}/${guardConfig.maxUnreplied})`,
-            state: { ...state },
-          };
-        }
-        const cooldownMs = guardConfig.cooldownMinutes * 60_000;
-        if (state.lastProactiveAt !== null && now - state.lastProactiveAt < cooldownMs) {
-          const remainMin = Math.ceil((cooldownMs - (now - state.lastProactiveAt)) / 60_000);
-          return {
-            allowed: false,
-            reason: `proactive cooldown active (${remainMin} min remaining)`,
-            state: { ...state },
-          };
-        }
-        if (commit) {
-          state.unrepliedCount += 1;
-          state.lastProactiveAt = now;
-          state.lastCountedTurnKey = turnKey || null;
-          persist();
-        }
+    for (const path of wanted) {
+      try {
+        const locked = withProtectedFile(path, (fd, info) => {
+          const mode = Number(info.mode & 0o7777n);
+          const lockedMode = mode & ~0o222;
+          if (mode === lockedMode) return false;
+          fchmodSync(fd, lockedMode);
+          changed.set(path, { dev: info.dev, ino: info.ino, mode, lockedMode });
+          return true;
+        });
+        if (locked) lockedCount += 1;
+      } catch {
+        // A missing or inaccessible file does not prevent protecting the rest.
       }
-      return { allowed: true, reason: null, state: { ...state } };
-    },
+    }
+    return { lockedCount, unlockedCount };
   };
 }
 
-/**
- * Apply or release OS-level read-only file protection on `AGENTS.md` and `关于他.md`.
- */
-export function applyFileGuard(fileGuardConfig, extraWorkspaceDir = null) {
-  if (!fileGuardConfig) return { lockedCount: 0, unlockedCount: 0 };
-  const dirs = new Set([
-    ...(Array.isArray(fileGuardConfig.workspaceDirs) ? fileGuardConfig.workspaceDirs : []),
-    join(homedir(), '.dsh', 'im'),
-    ...(extraWorkspaceDir ? [extraWorkspaceDir] : []),
-  ]);
-  const files = Array.isArray(fileGuardConfig.protectedFiles)
-    ? fileGuardConfig.protectedFiles
-    : ['AGENTS.md', '关于他.md'];
+const standaloneFileGuard = createFileGuard();
 
-  const mode = fileGuardConfig.enabled ? 0o444 : 0o666;
-  let count = 0;
-  for (const dir of dirs) {
-    if (!dir) continue;
-    for (const fileName of files) {
-      if (!fileName) continue;
-      const targetPath = join(dir, fileName);
-      try {
-        if (existsSync(targetPath) && statSync(targetPath).isFile()) {
-          chmodSync(targetPath, mode);
-          count += 1;
-        }
-      } catch {
-        // ignore permission errors on non-owned paths
-      }
-    }
-  }
-  return fileGuardConfig.enabled
-    ? { lockedCount: count, unlockedCount: 0 }
-    : { lockedCount: 0, unlockedCount: count };
+export function applyFileGuard(fileGuardConfig, extraWorkspaceDir = null) {
+  return standaloneFileGuard(fileGuardConfig, extraWorkspaceDir ? [extraWorkspaceDir] : []);
 }
 
 function sleep(ms, signal) {
@@ -481,8 +412,20 @@ function channelAllowed(channel, channels) {
   return channels.includes(String(channel ?? '').toLowerCase());
 }
 
-export async function resolveDeliveryRoute(dshIm, sessionId, cfg, { isSuperseded = false } = {}) {
-  const described = sessionId ? await dshIm.describeConversation(sessionId) : null;
+export async function resolveDeliveryRoute(dshIm, sessionId, cfg, { isSuperseded = false, knownBinding = null } = {}) {
+  if (!sessionId || (isSuperseded && cfg?.sessionSwitchGuard?.enabled && cfg.sessionSwitchGuard.blockFallbackDelivery)) {
+    return null;
+  }
+  let described;
+  try {
+    described = describeBindingSync(dshIm, sessionId);
+    if (!described?.botId) {
+      if (typeof dshIm.describeConversation !== 'function') return null;
+      described = await dshIm.describeConversation(sessionId);
+    }
+  } catch {
+    return null;
+  }
   if (described?.botId) {
     const draftTarget = draftTargetFromConversation(described);
     if (draftTarget) {
@@ -493,13 +436,10 @@ export async function resolveDeliveryRoute(dshIm, sessionId, cfg, { isSuperseded
         usedFallback: false,
       };
     }
-  }
-
-  if (isSuperseded && cfg?.sessionSwitchGuard?.enabled && cfg?.sessionSwitchGuard?.blockFallbackDelivery) {
     return null;
   }
 
-  if (!cfg?.fallbackTarget?.enabled) return null;
+  if (described || knownBinding?.botId || !cfg?.fallbackTarget?.enabled) return null;
   if (typeof dshIm?.listBots !== 'function' || typeof dshIm?.listTargets !== 'function') return null;
 
   try {
@@ -518,27 +458,44 @@ export async function resolveDeliveryRoute(dshIm, sessionId, cfg, { isSuperseded
       return aMatch - bMatch;
     });
 
+    let matchedRoute = null;
     for (const bot of orderedBots) {
       const botId = bot?.botId ?? bot?.id;
       if (!botId) continue;
       const targets = await dshIm.listTargets(botId);
       if (!Array.isArray(targets) || targets.length === 0) continue;
       const chosen = prefTargetId
-        ? targets.find((t) => t?.targetId === prefTargetId) ?? targets[0]
-        : targets[0];
+        ? targets.find((t) => t?.targetId === prefTargetId)
+        : targets.find((t) => t?.targetId);
       if (chosen?.targetId) {
-        return {
+        if (matchedRoute) return null;
+        matchedRoute = {
           botId,
           channel: bot?.channel ?? prefChannel,
           targetOrDraft: chosen.targetId,
           usedFallback: true,
         };
+        if (!prefTargetId) return matchedRoute;
       }
     }
+    return matchedRoute;
   } catch {
     return null;
   }
   return null;
+}
+
+function sameDeliveryRoute(previous, next) {
+  return next?.botId === previous.botId && next.channel === previous.channel
+    && next.usedFallback === previous.usedFallback
+    && JSON.stringify(next.targetOrDraft) === JSON.stringify(previous.targetOrDraft);
+}
+
+function canContinueDelivery(previous, cfg, route) {
+  return cfg.enabled && cfg.multiBubble.enabled && channelAllowed(route.channel, cfg.multiBubble.channels)
+    && (!route.usedFallback || (cfg.fallbackTarget.enabled
+      && cfg.fallbackTarget.preferredTargetId === previous.fallbackTarget.preferredTargetId
+      && cfg.fallbackTarget.preferredChannel === previous.fallbackTarget.preferredChannel));
 }
 
 function sendJson(response, status, body) {
@@ -574,7 +531,7 @@ function readJsonBody(request) {
   });
 }
 
-export function saveLiveConfig(baseConfig, patch = {}) {
+export function saveLiveConfig(baseConfig, patch = {}, syncFileGuard = applyFileGuard) {
   const current = resolveLiveConfig(baseConfig);
   const next = normalizeConfig({
     ...current,
@@ -589,7 +546,7 @@ export function saveLiveConfig(baseConfig, patch = {}) {
     keepAwake: { ...current.keepAwake, ...(patch?.keepAwake ?? {}) },
     importantDates: { ...current.importantDates, ...(patch?.importantDates ?? {}) },
     sessionSwitchGuard: { ...current.sessionSwitchGuard, ...(patch?.sessionSwitchGuard ?? {}) },
-    configFile: baseConfig.configFile,
+    configFile: baseConfig.configFile ?? false,
   });
   if (baseConfig.configFile) {
     mkdirSync(dirname(baseConfig.configFile), { recursive: true });
@@ -608,7 +565,7 @@ export function saveLiveConfig(baseConfig, patch = {}) {
     };
     writeFileSync(baseConfig.configFile, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
   }
-  applyFileGuard(next.fileGuard);
+  syncFileGuard?.(next.enabled ? next.fileGuard : null);
   return next;
 }
 
@@ -621,6 +578,7 @@ function mountSettingsHttp(
   supersededTracker,
   logger,
   getLastBubbleTrace = () => null,
+  getConnection = () => null,
 ) {
   if (typeof webCtx?.webServer?.register !== 'function') return;
   const registerRoute = () => webCtx.webServer.register({
@@ -628,13 +586,24 @@ function mountSettingsHttp(
     path: SETTINGS_ROUTE,
     handler: async (request, response) => {
       try {
+        const connection = getConnection();
+        if (typeof connection?.admit !== 'function') {
+          sendJson(response, 503, { ok: false, error: 'authentication-unavailable' });
+          return;
+        }
+        const admission = connection.admit(request);
+        if (admission?.peer?.principal?.kind !== 'owner') {
+          const status = admission?.rejection === 401 ? 401 : 403;
+          sendJson(response, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' });
+          return;
+        }
         if (request.method === 'GET') {
           const cfg = resolveLiveConfig(getBaseConfig());
           sendJson(response, 200, {
             ok: true,
             meta: PKG_META,
             settings: cfg,
-            proactiveState: proactiveTracker.getState(),
+            proactiveState: proactiveTracker.getSummary(),
             keepAwakeStatus: keepAwakeManager.getStatus(),
             sessionSwitchState: supersededTracker.getState(),
             lastBubbleTrace: getLastBubbleTrace(),
@@ -642,6 +611,10 @@ function mountSettingsHttp(
           return;
         }
         if (request.method === 'POST') {
+          if (request.headers?.['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+            sendJson(response, 415, { ok: false, error: 'unsupported-media-type' });
+            return;
+          }
           const body = await readJsonBody(request);
           if (body?.action === 'resetProactiveState') {
             const resetState = proactiveTracker.reset();
@@ -657,7 +630,7 @@ function mountSettingsHttp(
           }
           if (body?.action === 'sleepDisplayNow') {
             const result = typeof keepAwakeManager?.sleepDisplayNow === 'function'
-              ? keepAwakeManager.sleepDisplayNow({ delayMs: body?.delayMs ?? 0 })
+              ? await keepAwakeManager.sleepDisplayNow({ delayMs: body?.delayMs ?? 0 })
               : { ok: false, error: 'sleep-display-unavailable' };
             sendJson(response, result.ok ? 200 : 400, {
               ...result,
@@ -665,13 +638,13 @@ function mountSettingsHttp(
             });
             return;
           }
-          const updated = saveLiveConfig(getBaseConfig(), body);
+          const updated = saveLiveConfig(getBaseConfig(), body, null);
           setRuntimeConfig(updated);
           const kaStatus = keepAwakeManager.apply(updated.enabled ? updated.keepAwake : { enabled: false });
           sendJson(response, 200, {
             ok: true,
             settings: updated,
-            proactiveState: proactiveTracker.getState(),
+            proactiveState: proactiveTracker.getSummary(),
             keepAwakeStatus: kaStatus,
             sessionSwitchState: supersededTracker.getState(),
             lastBubbleTrace: getLastBubbleTrace(),
@@ -693,16 +666,17 @@ function mountSettingsHttp(
 }
 
 /**
- * Observe global `session/event` stream so single-bubble proactive turns
- * (where `im_send_bubbles` was not called) and user replies are 100% tracked.
+ * Observe completed scheduled replies and incoming user replies.
  */
-export function installSessionEventObserver(eventCtx, proactiveTracker, getConfig, { isImSession = null } = {}) {
+export function installSessionEventObserver(eventCtx, proactiveTracker, getConfig, {
+  isImSession = null, scopeForSession, onTurnEnd,
+} = {}) {
   if (typeof eventCtx?.on !== 'function') return null;
   const turnStates = new Map();
 
   return eventCtx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);
-    if (!sessionId || !event?.type) return;
+    if (!sessionId || !event?.type || (event.surfaceOp && event.surfaceOp !== 'append')) return;
 
     if (event.type === 'turn/start') {
       const turn = Number.isInteger(event.data?.turn) ? event.data.turn : 0;
@@ -711,6 +685,8 @@ export function installSessionEventObserver(eventCtx, proactiveTracker, getConfi
         turnKey: `${sessionId}\u0000${turn}`,
         sawUser: false,
         sawProactive: false,
+        sawOrdinarySchedule: false,
+        hasAnswer: false,
         isIm: typeof isImSession === 'function' ? Boolean(isImSession(sessionId, session, event)) : true,
       });
       return;
@@ -724,6 +700,8 @@ export function installSessionEventObserver(eventCtx, proactiveTracker, getConfi
           turnKey: `${sessionId}\u00000`,
           sawUser: false,
           sawProactive: false,
+          sawOrdinarySchedule: false,
+          hasAnswer: false,
           isIm: typeof isImSession === 'function' ? Boolean(isImSession(sessionId, session, event)) : true,
         };
         turnStates.set(sessionId, st);
@@ -732,33 +710,51 @@ export function installSessionEventObserver(eventCtx, proactiveTracker, getConfi
       }
       if (!st.isIm) return;
       const src = event.data?.source;
-      if (src?.kind === 'schedule' || src?.form === 'notice') {
-        st.sawProactive = true;
-      } else if (src?.kind === 'user' || src === undefined) {
+      if (src?.kind === 'schedule') {
+        if (isManagedProactiveMessage({ source: src, content: event.data.content ?? event.data.message?.content })) {
+          st.sawProactive = true;
+        } else {
+          st.sawOrdinarySchedule = true;
+        }
+      } else if (isUserMessageSource(src) && !st.sawUser) {
         st.sawUser = true;
-        proactiveTracker.onUserTurn();
+        proactiveTracker.releaseProactive(st.turnKey);
+        const cfg = getConfig();
+        if (cfg.enabled && cfg.proactiveGuard.enabled) {
+          proactiveTracker.onUserTurn(scopeForSession?.(sessionId), sessionId);
+        }
       }
       return;
     }
 
+    const st = turnStates.get(sessionId);
+    if (st?.isIm) {
+      if (event.type === 'tool/call') st.hasAnswer = false;
+      if (event.type === 'assistant/message' && !event.data?.interrupted) {
+        st.hasAnswer ||= Boolean(extractContentText(event.data?.message?.content ?? event.data?.content).trim());
+      }
+    }
+
     if (event.type === 'turn/end') {
-      const st = turnStates.get(sessionId);
-      if (st && st.isIm && st.sawProactive && !st.sawUser) {
+      const reason = event.data?.reason;
+      const completed = (reason?.kind ?? reason) === 'completed';
+      if (st?.isIm && st.sawProactive && !st.sawOrdinarySchedule && !st.sawUser && st.hasAnswer && completed) {
         const cfg = getConfig();
         if (cfg.enabled && cfg.proactiveGuard?.enabled) {
-          proactiveTracker.checkOrCommitProactive(st.turnKey, cfg.proactiveGuard, { commit: true });
+          proactiveTracker.checkOrCommitProactive(st.turnKey, cfg.proactiveGuard, {
+            commit: true, scope: scopeForSession?.(sessionId),
+          });
         }
+      }
+      if (st) {
+        proactiveTracker.releaseProactive(st.turnKey);
+        onTurnEnd?.(st.turnKey, completed && st.hasAnswer);
       }
       turnStates.delete(sessionId);
     }
   }, { global: true });
 }
 
-/**
- * Add a natural pre-reply pause on IM-bound user turns via DSH's `agent/pre-step`
- * middleware so single-bubble replies do not fire instantaneously.
- * Strictly skips non-IM (desktop) sessions, scheduled proactive turns, and tool follow-ups.
- */
 function cacheSessionBinding(bindingCache, sessionId, described) {
   if (!bindingCache || !sessionId || !described?.botId) return;
   bindingCache.set(sessionId, described);
@@ -766,6 +762,63 @@ function cacheSessionBinding(bindingCache, sessionId, described) {
     const oldest = bindingCache.keys().next().value;
     if (oldest !== undefined) bindingCache.delete(oldest);
   }
+}
+
+function describeBindingSync(dshIm, sessionId) {
+  try {
+    return sessionId ? dshIm?.describeConversationSync?.(sessionId) ?? null : null;
+  } catch {
+    return null;
+  }
+}
+
+async function lookupSessionBinding(dshIm, sessionId, cache, { reuseCached = false } = {}) {
+  const described = describeBindingSync(dshIm, sessionId);
+  if (described?.botId) return described;
+  const cached = cache?.get(sessionId);
+  if (reuseCached && cached?.botId) return cached;
+  if (!sessionId || typeof dshIm?.describeConversation !== 'function') return null;
+  try {
+    const resolved = await dshIm.describeConversation(sessionId);
+    if (cache?.get(sessionId) !== cached) return cache.get(sessionId);
+    if (resolved?.botId) cacheSessionBinding(cache, sessionId, resolved);
+    else if (cached?.botId) cache.delete(sessionId);
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+export function installProactiveGuardMiddleware(eventCtx, dshIm, getConfig, proactiveTracker, bindingCache, rememberScope) {
+  return eventCtx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next();
+    if (decision?.kind !== 'enter' || (payload.step ?? 1) !== 1) return decision;
+    const messages = decision.messages ?? [];
+    const ordinary = withoutManagedProactiveMessages(messages);
+    const managedTurn = isScheduledTurn(messages);
+    if (!managedTurn && ordinary.length === messages.length && ordinary.every((msg, index) => msg === messages[index])) {
+      return decision;
+    }
+    const cfg = getConfig();
+    if (!cfg.enabled || !cfg.proactiveGuard.enabled) return decision;
+    const sessionId = sessionIdOf(payload.agent?.session);
+    if (!sessionId) return decision;
+    const described = await lookupSessionBinding(dshIm, sessionId, bindingCache);
+    const inImScope = described?.botId || isConfiguredProtectedWorkspace(workspaceOf(payload.agent), cfg.fileGuard)
+      || messages.some((msg) => isImMessageSource(msg?.source));
+    if (!inImScope) return decision;
+    const live = getConfig();
+    if (!live.enabled || !live.proactiveGuard.enabled) return decision;
+    if (!managedTurn) return { ...decision, messages: ordinary };
+    const fallback = described?.botId ? null : await resolveDeliveryRoute(dshIm, sessionId, live);
+    const scope = proactiveScope(sessionId, described, fallback);
+    if (fallback?.usedFallback) rememberScope?.(sessionId, scope);
+    const latest = getConfig();
+    if (!latest.enabled || !latest.proactiveGuard.enabled) return decision;
+    const turnKey = `${sessionId}\u0000${payload.turn ?? currentTurnOf(payload.agent)}`;
+    const check = proactiveTracker.checkOrCommitProactive(turnKey, latest.proactiveGuard, { reserve: true, scope });
+    return check.allowed ? decision : { kind: 'reject' };
+  }, { global: true });
 }
 
 export function installPreReplyPauseMiddleware(
@@ -787,40 +840,17 @@ export function installPreReplyPauseMiddleware(
     if (decision?.kind !== 'enter') return decision;
 
     const cfg = getConfig();
-    if (!cfg?.enabled || !cfg?.typingDelay?.enabled || !cfg?.typingDelay?.preReplyPauseEnabled) {
-      return decision;
-    }
+    if (!cfg?.enabled || (Number.isInteger(payload?.step) && payload.step !== 1)) return decision;
+    const messages = Array.isArray(decision.messages) ? decision.messages : [];
+    const userMsgs = messages.filter((msg) => isUserMessageSource(msg?.source));
+    if (!cfg.typingDelay?.enabled || !cfg.typingDelay?.preReplyPauseEnabled || userMsgs.length === 0) return decision;
 
     const agent = payload?.agent;
     const sessionId = sessionIdOf(agent?.session);
     if (!sessionId) return decision;
 
-    let described = null;
-    if (typeof dshIm?.describeConversationSync === 'function') {
-      try {
-        described = dshIm.describeConversationSync(sessionId);
-      } catch {
-        described = null;
-      }
-    }
-    if (!described?.botId && bindingCache?.has(sessionId)) {
-      described = bindingCache.get(sessionId);
-    }
-    if (!described?.botId && typeof dshIm?.describeConversation === 'function') {
-      try {
-        described = await dshIm.describeConversation(sessionId);
-        if (described?.botId) {
-          cacheSessionBinding(bindingCache, sessionId, described);
-        }
-      } catch {
-        described = null;
-      }
-    }
+    const described = await lookupSessionBinding(dshIm, sessionId, bindingCache, { reuseCached: true });
     if (!described?.botId) return decision;
-
-    const messages = Array.isArray(decision.messages) ? decision.messages : [];
-    const userMsgs = messages.filter((m) => m?.source?.kind === 'user' || m?.source === undefined);
-    if (userMsgs.length === 0) return decision;
 
     const batchId = userMsgs.map((m) => m?.id ?? '').filter(Boolean).join(',') || `turn:${currentTurnOf(agent)}`;
     const key = `${sessionId}\u0000${batchId}`;
@@ -853,26 +883,32 @@ function defaultScheduleStoragePath() {
   return join(dshHome, 'storages', 'schedule.json');
 }
 
-export function readActiveSchedulesForSession(sessionId, scheduleFilePath = defaultScheduleStoragePath()) {
-  if (!sessionId || !scheduleFilePath || !existsSync(scheduleFilePath)) return [];
+function readScheduleTasks(scheduleFilePath) {
+  if (!scheduleFilePath) return null;
   try {
     const raw = JSON.parse(readFileSync(scheduleFilePath, 'utf8'));
     const tasks = raw?.tables?.tasks;
-    if (!tasks || typeof tasks !== 'object') return [];
-    const results = [];
-    for (const entry of Object.values(tasks)) {
-      if (entry?.status !== 'active') continue;
-      if (entry?.target?.sessionId !== sessionId) continue;
-      results.push({
-        id: entry?.record?.id ?? '',
-        title: String(entry?.record?.title ?? '').trim() || '未命名提醒',
-        scheduledAt: entry?.record?.scheduledAt ?? null,
-      });
-    }
-    return results;
+    if (!tasks || typeof tasks !== 'object' || Array.isArray(tasks)) return null;
+    const rows = Object.values(tasks);
+    if (rows.some((entry) => !['active', 'paused', 'ended'].includes(entry?.status)
+      || (entry.status === 'active' && (!entry.target || typeof entry.target !== 'object')))) return null;
+    return rows.filter((entry) => entry.status === 'active');
   } catch {
-    return [];
+    return null;
   }
+}
+
+function activeSchedulesForSession(sessionId, tasks) {
+  if (!sessionId || !tasks) return null;
+  return tasks.filter((entry) => entry?.target?.sessionId === sessionId).map((entry) => ({
+    id: entry?.record?.id ?? '',
+    title: String(entry?.record?.title ?? '').trim() || '未命名提醒',
+    scheduledAt: entry?.record?.scheduledAt ?? null,
+  }));
+}
+
+export function readActiveSchedulesForSession(sessionId, scheduleFilePath = defaultScheduleStoragePath()) {
+  return activeSchedulesForSession(sessionId, readScheduleTasks(scheduleFilePath));
 }
 
 export function createSupersededSessionTracker({
@@ -933,18 +969,19 @@ export function createSupersededSessionTracker({
         botId: payload?.botId ?? null,
         conversationKey: payload?.conversationKey ?? null,
       };
-      // Bound map size to 200 most recent unbound sessions
+      const activeTasks = readScheduleTasks(scheduleFilePath);
       const keys = Object.keys(state.superseded);
-      if (keys.length > 200) {
+      if (keys.length > 200 && activeTasks) {
+        const sessionsWithTasks = new Set(activeTasks.map((entry) => entry?.target?.sessionId));
         const sorted = keys.sort((a, b) => (state.superseded[a]?.unboundAt ?? 0) - (state.superseded[b]?.unboundAt ?? 0));
         for (const k of sorted.slice(0, keys.length - 200)) {
-          delete state.superseded[k];
+          if (!sessionsWithTasks.has(k)) delete state.superseded[k];
         }
       }
       const cKey = chatKeyOf(payload);
       if (cKey) {
-        const pending = readActiveSchedulesForSession(sid, scheduleFilePath);
-        if (pending.length > 0) {
+        const pending = activeSchedulesForSession(sid, activeTasks);
+        if (pending?.length > 0) {
           state.pendingHandoff[cKey] = {
             fromSessionId: sid,
             recordedAt: nowFn(),
@@ -962,13 +999,15 @@ export function createSupersededSessionTracker({
         persist();
       }
     },
-    consumeHandoffNotices(botId, conversationKey) {
+    getHandoffNotice(botId, conversationKey) {
       const cKey = botId && conversationKey ? `${botId}\u0000${conversationKey}` : null;
-      if (!cKey || !state.pendingHandoff[cKey]) return [];
-      const entry = state.pendingHandoff[cKey];
-      delete state.pendingHandoff[cKey];
+      const entry = cKey ? state.pendingHandoff[cKey] : null;
+      return Array.isArray(entry?.tasks) ? { cKey, entry, tasks: entry.tasks } : null;
+    },
+    confirmHandoffNotice(notice) {
+      if (state.pendingHandoff[notice.cKey] !== notice.entry) return;
+      delete state.pendingHandoff[notice.cKey];
       persist();
-      return Array.isArray(entry?.tasks) ? entry.tasks : [];
     },
   };
 }
@@ -978,7 +1017,7 @@ export function installSessionBindingGuard(
   supersededTracker,
   getConfig,
   logger,
-  { bindingCache = null } = {},
+  { bindingCache = null, onUnbind = null } = {},
 ) {
   if (typeof eventCtx?.on !== 'function') return null;
 
@@ -986,6 +1025,7 @@ export function installSessionBindingGuard(
     if (bindingCache && payload?.sessionId) {
       bindingCache.delete(payload.sessionId);
     }
+    onUnbind?.(payload?.sessionId);
     const cfg = getConfig();
     if (!cfg?.enabled || !cfg?.sessionSwitchGuard?.enabled) return;
     supersededTracker.markUnbound(payload);
@@ -1024,10 +1064,18 @@ export function createCompanionPlugin({
     apply(ctx, rawConfig = {}) {
       let baseConfig = normalizeConfig(rawConfig);
       const logger = typeof ctx?.logger === 'function' ? ctx.logger(name) : (ctx?.logger ?? console);
-      const turnBubbleCounts = new Map();
-      const turnSentTexts = new Map();
+      const bubbleTurns = new Map();
+      const handoffTurns = new Map();
+      const schedulingSessions = new Set();
+      const activeScheduleChecks = new WeakMap();
+      const fallbackScopes = new Map();
       const sessionBindingCache = new Map();
+      const claimedInputs = new WeakMap();
+      const boundWorkspaces = new Map();
+      const syncFileGuard = createFileGuard();
       let activeDshIm = null;
+      let activeConnection = null;
+      let activeSchedule = null;
       let lastBubbleTrace = null;
       const proactiveTracker = createProactiveStateTracker({
         stateFile: stateFilePathFrom(baseConfig),
@@ -1041,30 +1089,43 @@ export function createCompanionPlugin({
       const keepAwakeManager = keepAwakeFactory({ logger });
 
       const getConfig = () => resolveLiveConfig(baseConfig);
-      const setRuntimeConfig = (updated) => { baseConfig = updated; };
+      const refreshFileGuard = (cfg) => syncFileGuard(cfg.enabled ? cfg.fileGuard : null, boundWorkspaces.values());
+      const setRuntimeConfig = (updated) => {
+        baseConfig = updated;
+        refreshFileGuard(updated);
+      };
       const getTurnKey = (sessionId, agent) => `${sessionId}\u0000${currentTurnOf(agent)}`;
+      const scopedConversation = (sessionId) => describeBindingSync(activeDshIm, sessionId) ?? sessionBindingCache.get(sessionId);
+      const scopeForSession = (sessionId, described = scopedConversation(sessionId)) => described?.botId
+        ? proactiveScope(sessionId, described)
+        : fallbackScopes.get(sessionId) ?? proactiveScope(sessionId);
       const isImSessionForObserver = (sessionId, session, event) => {
         if (sessionBindingCache.has(sessionId)) return true;
-        if (typeof activeDshIm?.describeConversationSync === 'function') {
-          try {
-            if (activeDshIm.describeConversationSync(sessionId)?.botId) return true;
-          } catch {
-            // ignore
-          }
-        }
+        if (describeBindingSync(activeDshIm, sessionId)?.botId) return true;
         if (isImMessageSource(event?.data?.source)) return true;
         const sessWs = session?.workspace ?? session?.cwd ?? session?.header?.cwd ?? null;
         if (sessWs && isConfiguredProtectedWorkspace(sessWs, getConfig().fileGuard)) return true;
         return false;
       };
+      const observerOptions = {
+        isImSession: isImSessionForObserver,
+        scopeForSession,
+        onTurnEnd(turnKey, completed) {
+          bubbleTurns.delete(turnKey);
+          const notice = handoffTurns.get(turnKey);
+          if (completed && notice) supersededTracker.confirmHandoffNotice(notice);
+          handoffTurns.delete(turnKey);
+        },
+      };
 
       // Apply file guard & keep-awake at startup
       const initialCfg = getConfig();
-      applyFileGuard(initialCfg.fileGuard);
+      refreshFileGuard(initialCfg);
       keepAwakeManager.apply(initialCfg.enabled ? initialCfg.keepAwake : { enabled: false });
 
       if (typeof ctx?.effect === 'function') {
         ctx.effect(() => () => keepAwakeManager.stop(), `${name}: keep-awake cleanup`);
+        ctx.effect(() => () => syncFileGuard(null), `${name}: file guard cleanup`);
       }
 
       // 1. Mount HTTP settings endpoint immediately on root `webServer`
@@ -1077,13 +1138,38 @@ export function createCompanionPlugin({
         supersededTracker,
         logger,
         () => lastBubbleTrace,
+        () => activeConnection,
       );
+
+      if (typeof ctx?.inject === 'function') {
+        ctx.inject(['connection'], (connectionCtx) => {
+          const connection = connectionCtx.connection;
+          activeConnection = connection;
+          connectionCtx.effect?.(() => () => {
+            if (activeConnection === connection) activeConnection = null;
+          }, `${name}: settings authentication`);
+        });
+        ctx.inject(['schedule'], (scheduleCtx) => {
+          const schedule = scheduleCtx.schedule;
+          activeSchedule = schedule;
+          scheduleCtx.effect?.(() => () => {
+            if (activeSchedule === schedule) activeSchedule = null;
+          }, `${name}: proactive schedule service`);
+        });
+      } else {
+        activeConnection = ctx?.connection ?? null;
+        activeSchedule = ctx?.schedule ?? null;
+      }
 
       // 2. Mount global `session/event` & `dsh-im/session-unbind` observers
       if (typeof ctx?.on === 'function') {
-        installSessionEventObserver(ctx, proactiveTracker, getConfig, { isImSession: isImSessionForObserver });
+        installSessionEventObserver(ctx, proactiveTracker, getConfig, observerOptions);
         const disposeBindingGuard = installSessionBindingGuard(ctx, supersededTracker, getConfig, logger, {
           bindingCache: sessionBindingCache,
+          onUnbind(sessionId) {
+            fallbackScopes.delete(sessionId);
+            if (boundWorkspaces.delete(sessionId)) refreshFileGuard(getConfig());
+          },
         });
         if (disposeBindingGuard && typeof ctx?.effect === 'function') {
           ctx.effect(() => disposeBindingGuard, `${name}: session binding guard`);
@@ -1101,37 +1187,44 @@ export function createCompanionPlugin({
         }
 
         if (typeof toolCtx?.on === 'function' && typeof ctx?.on !== 'function') {
-          installSessionEventObserver(toolCtx, proactiveTracker, getConfig, { isImSession: isImSessionForObserver });
+          installSessionEventObserver(toolCtx, proactiveTracker, getConfig, observerOptions);
         }
 
-        const resolveAgentImScope = async (agent, cfg) => {
+        const agentImScope = (agent, cfg, described) => {
           const ws = workspaceOf(agent);
           const sessionId = sessionIdOf(agent?.session);
-          let described = sessionId && typeof dshIm.describeConversationSync === 'function'
-            ? dshIm.describeConversationSync(sessionId)
-            : null;
-          if (!described?.botId && sessionId && sessionBindingCache.has(sessionId)) {
-            described = sessionBindingCache.get(sessionId);
-          }
-          if (!described?.botId && sessionId && typeof dshIm.describeConversation === 'function') {
-            try {
-              const resolved = await dshIm.describeConversation(sessionId);
-              if (resolved?.botId) {
-                described = resolved;
-                cacheSessionBinding(sessionBindingCache, sessionId, resolved);
-              }
-            } catch {
-              // ignore lookup errors
-            }
-          }
+          const messages = currentTurnMessages(agent, claimedInputs.get(agent));
           const isBoundIm = Boolean(described?.botId);
-          const hasImSignal = hasImSignalInAgent(agent);
+          const hasImSignal = messages.some((msg) => isImMessageSource(msg?.source));
           const isProtectedWs = isConfiguredProtectedWorkspace(ws, cfg.fileGuard);
-          const turnKind = classifyCurrentTurn(agent);
-          const inImScope = isBoundIm
-            || hasImSignal
-            || (isProtectedWs && (turnKind === 'proactive' || cfg.fallbackTarget.enabled));
-          return { ws, sessionId, described, isBoundIm, hasImSignal, isProtectedWs, turnKind, inImScope };
+          const turnKind = isScheduledTurn(messages) ? 'proactive' : 'user';
+          const inImScope = isBoundIm || hasImSignal || isProtectedWs;
+          return { ws, sessionId, described, isBoundIm, isProtectedWs, turnKind, inImScope };
+        };
+
+        const resolveAgentImScope = async (agent, cfg) => {
+          const sessionId = sessionIdOf(agent?.session);
+          const described = await lookupSessionBinding(dshIm, sessionId, sessionBindingCache);
+          return agentImScope(agent, cfg, described);
+        };
+
+        const findActiveSchedules = async (sessionId) => {
+          const stored = readActiveSchedulesForSession(sessionId, scheduleFilePath);
+          if (stored !== null || typeof activeSchedule?.list !== 'function') return stored;
+          try {
+            const found = [];
+            let offset = 0;
+            while (true) {
+              const page = await activeSchedule.list({ active: true, limit: 50, offset });
+              if (!Array.isArray(page?.items) || !Number.isInteger(page.total)) return null;
+              found.push(...page.items.filter((item) => item?.target?.sessionId === sessionId));
+              offset += page.items.length;
+              if (offset >= page.total) return found;
+              if (page.items.length === 0) return null;
+            }
+          } catch {
+            return null;
+          }
         };
 
         const sendBubblesTool = Object.freeze({
@@ -1166,17 +1259,29 @@ export function createCompanionPlugin({
                   type: 'array',
                   items: { type: 'string' },
                 },
+                unsentMessages: { type: 'array', items: { type: 'string' } },
+                uncertainMessages: { type: 'array', items: { type: 'string' } },
                 skipped: { type: 'boolean' },
                 reason: { type: 'string' },
               },
               required: ['sentCount', 'skipped'],
             },
-            render: (_args, value) => [{
-              type: 'text',
-              text: value.skipped
-                ? `Skipped sending bubbles (${value.reason ?? 'disabled'}). Send your full reply normally.`
-                : `Already delivered ${value.sentCount} leading bubble(s) to IM: ${JSON.stringify(value.sentMessages ?? [])}. Now output ONLY your final remaining sentence—DO NOT repeat any of the delivered sentences above.`,
-            }],
+            presentationMeta: (_args, value) => ({ sentCount: value.sentCount }),
+            render: (_args, value) => {
+              const delivered = value.sentMessages ?? [];
+              const uncertain = value.uncertainMessages ?? [];
+              const unsent = value.unsentMessages ?? [];
+              if (!delivered.length && !uncertain.length && !unsent.length) {
+                return [{ type: 'text', text: `No bubbles sent (${value.reason ?? 'disabled'}). Continue the reply without repeating any previous delivery.` }];
+              }
+              const text = [
+                delivered.length > 0 && `Delivered to IM: ${JSON.stringify(delivered)}. Do not repeat these sentences.`,
+                uncertain.length > 0 && `Delivery is uncertain: ${JSON.stringify(uncertain)}. Do not resend or repeat these sentences.`,
+                unsent.length > 0 && `Definitely unsent: ${JSON.stringify(unsent)}. Include any needed unsent content in the remaining reply.`,
+                'Finish with your normal final reply.',
+              ].filter(Boolean).join(' ');
+              return [{ type: 'text', text }];
+            },
           },
           async execute(args, exec) {
             const cfg = getConfig();
@@ -1195,45 +1300,31 @@ export function createCompanionPlugin({
               return { sentCount: 0, sentMessages: [], skipped: true, reason: 'current session is not an IM session' };
             }
 
-            const turnKind = classifyCurrentTurn(exec?.agent);
-            const turnKey = getTurnKey(sessionId ?? 'no-session', exec?.agent);
-
-            if (turnKind === 'user') {
-              proactiveTracker.onUserTurn();
-            } else {
-              const check = proactiveTracker.checkOrCommitProactive(turnKey, cfg.proactiveGuard, { commit: true });
-              if (!check.allowed) {
-                return { sentCount: 0, sentMessages: [], skipped: true, reason: check.reason };
-              }
-            }
-
-            const routeInfo = await resolveDeliveryRoute(dshIm, sessionId, cfg, { isSuperseded });
+            const turnKey = getTurnKey(sessionId, exec?.agent);
+            const proactive = scope.turnKind === 'proactive';
+            const routeInfo = await resolveDeliveryRoute(dshIm, sessionId, cfg, { isSuperseded, knownBinding: scope.described });
             if (!routeInfo) {
               return { sentCount: 0, sentMessages: [], skipped: true, reason: 'current session is not bound to an IM chat and no fallback target found' };
             }
+            const guardScope = proactiveScope(sessionId, scope.described, routeInfo);
+            if (routeInfo.usedFallback) fallbackScopes.set(sessionId, guardScope);
 
             if (!channelAllowed(routeInfo.channel, cfg.multiBubble.channels)) {
               return { sentCount: 0, sentMessages: [], skipped: true, reason: `channel ${routeInfo.channel} is not enabled` };
             }
 
-            const alreadySent = turnBubbleCounts.get(turnKey) ?? 0;
-            const remaining = Math.max(0, cfg.multiBubble.maxBubblesPerTurn - alreadySent);
+            const state = bubbleTurns.get(turnKey) ?? { sent: new Set(), uncertain: new Set(), pending: new Set() };
+            const remaining = cfg.multiBubble.maxBubblesPerTurn - state.sent.size - state.uncertain.size - state.pending.size;
             if (remaining <= 0) {
               return { sentCount: 0, sentMessages: [], skipped: true, reason: 'per-turn bubble limit reached' };
-            }
-
-            let seenSet = turnSentTexts.get(turnKey);
-            if (!seenSet) {
-              seenSet = new Set();
-              turnSentTexts.set(turnKey, seenSet);
             }
 
             const rawList = Array.isArray(args?.messages) ? args.messages : [];
             const deduped = [];
             for (const item of rawList) {
               const text = [...String(item ?? '').trim()].slice(0, cfg.multiBubble.maxTextLength).join('');
-              if (!text || seenSet.has(text)) continue;
-              seenSet.add(text);
+              if (!text || state.sent.has(text) || state.uncertain.has(text) || state.pending.has(text)) continue;
+              state.pending.add(text);
               deduped.push(text);
               if (deduped.length >= remaining) break;
             }
@@ -1241,62 +1332,120 @@ export function createCompanionPlugin({
             if (deduped.length === 0) {
               return { sentCount: 0, sentMessages: [], skipped: true, reason: 'no non-duplicate messages to send' };
             }
+            bubbleTurns.set(turnKey, state);
 
-            let sentCount = 0;
             const sentMessages = [];
+            const uncertainMessages = [];
             const traceBubbles = [];
             const turnStartedAt = nowFn();
-            for (let i = 0; i < deduped.length; i += 1) {
-              const text = deduped[i];
-              const delayMs = computeTypingDelayMs(text, cfg.typingDelay, random);
-              await sleepFn(delayMs, exec?.signal);
-              const sendStartedAt = nowFn();
-              const result = await dshIm.send(routeInfo.botId, routeInfo.targetOrDraft, text, {
-                signal: exec?.signal,
-                format: 'plain',
-              });
-              const sentAt = nowFn();
-              if (result?.sent !== true) {
-                throw new Error(`dshIm.send did not confirm delivery for bubble #${i + 1}`);
+            let reason;
+            let tailPauseMs = 0;
+            try {
+              for (const text of deduped) {
+                if (proactive) {
+                  const check = proactiveTracker.checkOrCommitProactive(turnKey, getConfig().proactiveGuard, { scope: guardScope });
+                  if (!check.allowed) {
+                    reason = check.reason;
+                    break;
+                  }
+                }
+                const delayMs = computeTypingDelayMs(text, cfg.typingDelay, random);
+                await sleepFn(delayMs, exec?.signal);
+                const routeConfig = getConfig();
+                const currentRoute = canContinueDelivery(cfg, routeConfig, routeInfo)
+                  && await resolveDeliveryRoute(dshIm, sessionId, routeConfig, {
+                    isSuperseded: supersededTracker.isSuperseded(sessionId),
+                    knownBinding: routeInfo.usedFallback ? null : { botId: routeInfo.botId },
+                  });
+                const live = getConfig();
+                const bindingNow = scopedConversation(sessionId);
+                const bindingChanged = bindingNow?.botId && (routeInfo.usedFallback
+                  || bindingNow.botId !== routeInfo.botId
+                  || JSON.stringify(draftTargetFromConversation(bindingNow)) !== JSON.stringify(routeInfo.targetOrDraft));
+                if (!sameDeliveryRoute(routeInfo, currentRoute) || !canContinueDelivery(cfg, live, routeInfo)
+                  || bindingChanged
+                  || (live.sessionSwitchGuard.enabled && live.sessionSwitchGuard.blockFallbackDelivery
+                    && supersededTracker.isSuperseded(sessionId))) {
+                  reason = 'delivery stopped by live settings or session switch';
+                  break;
+                }
+                if (exec?.signal?.aborted) {
+                  reason = 'cancelled before delivery';
+                  break;
+                }
+                if (proactive) {
+                  const check = proactiveTracker.checkOrCommitProactive(turnKey, live.proactiveGuard, { scope: guardScope });
+                  if (!check.allowed) {
+                    reason = check.reason;
+                    break;
+                  }
+                }
+                const sendStartedAt = nowFn();
+                let result;
+                try {
+                  result = await dshIm.send(routeInfo.botId, routeInfo.targetOrDraft, text, {
+                    signal: exec?.signal,
+                    format: 'plain',
+                  });
+                } catch (err) {
+                  if (DEFINITE_SEND_FAILURES.has(err?.code)) {
+                    reason = 'delivery rejected by IM';
+                    break;
+                  }
+                }
+                if (result?.sent !== true) {
+                  reason = 'delivery rejected by IM';
+                  if (result?.sent !== false) {
+                    state.uncertain.add(text);
+                    uncertainMessages.push(text);
+                    reason = 'IM delivery outcome is unknown';
+                  }
+                  break;
+                }
+                const sentAt = nowFn();
+                state.pending.delete(text);
+                state.sent.add(text);
+                sentMessages.push(text);
+                if (proactive && sentMessages.length === 1) {
+                  proactiveTracker.checkOrCommitProactive(turnKey, live.proactiveGuard, { commit: true, scope: guardScope });
+                }
+                traceBubbles.push({
+                  index: sentMessages.length,
+                  chars: [...text].length,
+                  delayMs,
+                  sendMs: Math.max(0, sentAt - sendStartedAt),
+                  sentAt,
+                });
               }
-              sentCount += 1;
-              sentMessages.push(text);
-              traceBubbles.push({
-                index: i + 1,
-                chars: [...text].length,
-                delayMs,
-                sendMs: Math.max(0, sentAt - sendStartedAt),
-                sentAt,
-              });
-              turnBubbleCounts.set(turnKey, alreadySent + sentCount);
+              if (sentMessages.length > 0 && !reason) {
+                tailPauseMs = computeTailPauseMs(cfg.typingDelay, random);
+                if (tailPauseMs > 0) await sleepFn(tailPauseMs, exec?.signal);
+              }
+            } catch {
+              reason = 'bubble sequence interrupted';
+            } finally {
+              for (const text of deduped) state.pending.delete(text);
             }
 
-            const tailPauseMs = computeTailPauseMs(cfg.typingDelay, random);
-            if (tailPauseMs > 0) {
-              await sleepFn(tailPauseMs, exec?.signal);
+            if (sentMessages.length > 0) {
+              const finishedAt = nowFn();
+              lastBubbleTrace = {
+                recordedAt: finishedAt,
+                channel: routeInfo.channel,
+                bubbles: traceBubbles,
+                tailPauseMs,
+                totalMs: Math.max(0, finishedAt - turnStartedAt),
+              };
             }
 
-            const finishedAt = nowFn();
-            lastBubbleTrace = {
-              recordedAt: finishedAt,
-              channel: routeInfo.channel,
-              bubbles: traceBubbles,
-              tailPauseMs,
-              totalMs: Math.max(0, finishedAt - turnStartedAt),
+            return {
+              sentCount: sentMessages.length, sentMessages, skipped: sentMessages.length === 0,
+              ...(reason ? {
+                reason,
+                unsentMessages: deduped.filter((text) => !sentMessages.includes(text) && !uncertainMessages.includes(text)),
+                uncertainMessages,
+              } : {}),
             };
-            logger?.info?.(
-              `[${name}] bubbles delivered (${routeInfo.channel}): ${traceBubbles.map((b) => `#${b.index} wait=${b.delayMs}ms api=${b.sendMs}ms`).join(' | ')} | tail=${tailPauseMs}ms`,
-            );
-
-            if (turnBubbleCounts.size > 200) {
-              const firstKey = turnBubbleCounts.keys().next().value;
-              if (firstKey !== undefined) {
-                turnBubbleCounts.delete(firstKey);
-                turnSentTexts.delete(firstKey);
-              }
-            }
-
-            return { sentCount, sentMessages, skipped: false };
           },
         });
 
@@ -1340,7 +1489,7 @@ export function createCompanionPlugin({
           },
           async execute(_args, exec) {
             const cfg = getConfig();
-            if (!cfg.enabled || !cfg.sticker.enabled) {
+            if (!cfg.enabled || !cfg.sticker.enabled || !(await resolveAgentImScope(exec?.agent, cfg)).inImScope) {
               return { enabled: false, dirName: cfg.sticker.dirName, stickers: [] };
             }
             const ws = workspaceOf(exec?.agent);
@@ -1402,7 +1551,7 @@ export function createCompanionPlugin({
           },
           async execute(_args, exec) {
             const cfg = getConfig();
-            if (!cfg.enabled || !cfg.importantDates.enabled) {
+            if (!cfg.enabled || !cfg.importantDates.enabled || !(await resolveAgentImScope(exec?.agent, cfg)).inImScope) {
               return {
                 enabled: false,
                 fileFound: false,
@@ -1438,7 +1587,7 @@ export function createCompanionPlugin({
             const cfg = getConfig();
             if (!cfg.enabled || !cfg.multiBubble.enabled) return false;
             const scope = await resolveAgentImScope(agent, cfg);
-            if (!scope.inImScope) return false;
+            if (!scope.inImScope || !scope.sessionId) return false;
             if (
               cfg.sessionSwitchGuard?.enabled
               && cfg.sessionSwitchGuard?.blockFallbackDelivery
@@ -1446,6 +1595,8 @@ export function createCompanionPlugin({
             ) {
               return false;
             }
+            if (!scope.isBoundIm && !cfg.fallbackTarget.enabled) return false;
+            if (scope.isBoundIm && !draftTargetFromConversation(scope.described)) return false;
             const activeChannel = scope.described?.channel ?? cfg.fallbackTarget.preferredChannel;
             return channelAllowed(activeChannel, cfg.multiBubble.channels);
           },
@@ -1467,16 +1618,117 @@ export function createCompanionPlugin({
           },
         });
 
+        const sanitizeProactiveTopic = (raw) => {
+          if (typeof raw !== 'string') return '';
+          const cleaned = raw
+            .replaceAll(PROACTIVE_MARKER, '')
+            .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          return [...cleaned].slice(0, 100).join('');
+        };
+        const autoScheduleEnabled = (cfg) => cfg.enabled && cfg.proactiveGuard.enabled
+          && cfg.proactiveGuard.autoRemindWhenEmpty && typeof activeSchedule?.create === 'function';
+        tools.register({
+          name: 'im_schedule_proactive',
+          description: 'Schedule one companion-initiated chat when this IM chat has no active reminders. Optionally pass a short topic memo to carry context into the next check-in. Use the normal DSH schedule tools for reminders requested by the user.',
+          parameters: {
+            type: 'object',
+            properties: {
+              topic: {
+                type: 'string',
+                description: 'Optional short memo of what to casually chat about next time (e.g. ask about dinner or follow up on a recent topic).',
+                maxLength: 100,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            schema: {
+              type: 'object',
+              additionalProperties: false,
+              properties: { scheduled: { type: 'boolean' }, scheduledAt: { type: 'string' }, reason: { type: 'string' } },
+              required: ['scheduled'],
+            },
+            render: (_args, result) => [{
+              type: 'text',
+              text: result.scheduled ? `Proactive chat scheduled for ${result.scheduledAt}.` : result.reason,
+            }],
+          },
+          async execute(args, exec) {
+            const cfg = getConfig();
+            const declined = (reason) => ({ scheduled: false, reason });
+            if (!autoScheduleEnabled(cfg)) return declined('Automatic proactive scheduling is disabled.');
+            const { sessionId, inImScope, described } = await resolveAgentImScope(exec?.agent, cfg);
+            if (!inImScope || !sessionId || supersededTracker.isSuperseded(sessionId)) return declined('No eligible IM session.');
+            const route = described?.botId ? null : await resolveDeliveryRoute(dshIm, sessionId, cfg);
+            if (!described?.botId && !route) return declined('No current IM delivery route.');
+            const scope = proactiveScope(sessionId, described, route);
+            if (route?.usedFallback) fallbackScopes.set(sessionId, scope);
+            if (schedulingSessions.has(scope)) return declined('A proactive task is already being checked.');
+            schedulingSessions.add(scope);
+            try {
+              const existing = await findActiveSchedules(sessionId);
+              if (existing === null) return declined('Active reminders could not be checked.');
+              if (existing.length > 0) return declined('This session already has an active reminder.');
+              const live = getConfig();
+              const state = proactiveTracker.getState(scope, sessionId);
+              if (!autoScheduleEnabled(live) || supersededTracker.isSuperseded(sessionId)
+                || state.unrepliedCount >= live.proactiveGuard.maxUnreplied) return declined('Proactive scheduling is paused.');
+              const scheduledAt = new Date(computeNextProactiveTimestamp(nowFn(), live.proactiveGuard, random)).toISOString();
+              const topic = sanitizeProactiveTopic(args?.topic);
+              const proactiveBody = topic
+                ? `在当前 IM 聊天里自然地发一条主动消息（上次留下的话题备忘：${topic}）。不要在聊天里提定时器。`
+                : '在当前 IM 聊天里自然地发一条主动问候。不要在聊天里提定时器。';
+              await activeSchedule.create({
+                title: 'IM 主动聊天',
+                prompt: `${PROACTIVE_MARKER}\n${proactiveBody}`,
+                timing: { kind: 'at', at: scheduledAt },
+                target: { kind: 'session', sessionId },
+              }, sessionId, exec?.signal);
+              return { scheduled: true, scheduledAt };
+            } catch {
+              return declined('DSH could not schedule the proactive chat.');
+            } finally {
+              schedulingSessions.delete(scope);
+            }
+          },
+        }, {
+          when: async ({ agent } = {}) => {
+            const cfg = getConfig();
+            if (!autoScheduleEnabled(cfg)) return false;
+            const { sessionId, inImScope, isBoundIm } = await resolveAgentImScope(agent, cfg);
+            if (!inImScope || !sessionId || supersededTracker.isSuperseded(sessionId)
+              || (!isBoundIm && !cfg.fallbackTarget.enabled)) return false;
+            const schedules = await findActiveSchedules(sessionId);
+            activeScheduleChecks.set(agent, { turnKey: getTurnKey(sessionId, agent), schedules });
+            return schedules?.length === 0;
+          },
+        });
+
         // Mount IM-only pre-reply pause middleware for single-bubble replies
         const preReplyCtx = typeof toolCtx?.on === 'function' ? toolCtx : ctx;
         if (typeof preReplyCtx?.on === 'function') {
+          preReplyCtx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
+            if (!agent || !message) return;
+            const input = claimedInputs.get(agent);
+            if (input?.turn === turn) input.messages.push(message);
+            else claimedInputs.set(agent, { turn, messages: [message] });
+          }, { global: true });
           const disposePreReply = installPreReplyPauseMiddleware(preReplyCtx, dshIm, getConfig, {
             sleepFn,
             random,
             bindingCache: sessionBindingCache,
           });
+          const disposeProactive = installProactiveGuardMiddleware(
+            preReplyCtx, dshIm, getConfig, proactiveTracker, sessionBindingCache,
+            (sessionId, scope) => fallbackScopes.set(sessionId, scope),
+          );
           if (disposePreReply && typeof preReplyCtx?.effect === 'function') {
             preReplyCtx.effect(() => disposePreReply, `${name}: pre-reply pause`);
+          }
+          if (disposeProactive && typeof preReplyCtx?.effect === 'function') {
+            preReplyCtx.effect(() => disposeProactive, `${name}: proactive admission`);
           }
         }
 
@@ -1487,55 +1739,30 @@ export function createCompanionPlugin({
             const cfg = getConfig();
             if (!cfg.enabled) return '';
 
-            const ws = workspaceOf(assembly?.agent);
-            const sessionId = sessionIdOf(assembly?.agent?.session);
-            let described = sessionId && typeof dshIm.describeConversationSync === 'function'
-              ? dshIm.describeConversationSync(sessionId)
-              : null;
-            if (!described?.botId && sessionId) {
-              if (sessionBindingCache.has(sessionId)) {
-                described = sessionBindingCache.get(sessionId);
-              } else if (typeof dshIm.describeConversation === 'function') {
-                Promise.resolve(dshIm.describeConversation(sessionId))
-                  .then((resolved) => {
-                    if (resolved?.botId) cacheSessionBinding(sessionBindingCache, sessionId, resolved);
-                  })
-                  .catch(() => {});
-              }
-            }
+            const agent = assembly?.agent;
+            const sessionId = sessionIdOf(agent?.session);
+            const described = scopedConversation(sessionId);
+            const { ws, isBoundIm, isProtectedWs, turnKind, inImScope } = agentImScope(agent, cfg, described);
+            const turnKey = getTurnKey(sessionId, agent);
 
             // If this session was superseded by /new or session switch, instruct it to stop and cancel its remaining schedules
-            if (!described?.botId && cfg.sessionSwitchGuard?.enabled && supersededTracker.isSuperseded(sessionId)) {
-              return '【旧会话已淘汰防分身】当前会话已被新的 IM 会话替代解绑。请勿再向 IM 发送消息，也不要再创建新的定时提醒；请立即使用定时任务管理工具取消本会话名下所有剩余待触发的定时任务。';
+            if (!isBoundIm && turnKind === 'proactive' && cfg.sessionSwitchGuard?.enabled
+              && supersededTracker.isSuperseded(sessionId)) {
+              return '【旧会话已淘汰防分身】当前会话已被新的 IM 会话替代解绑。请勿再向 IM 发送消息或新建主动聊天提醒。只清理本会话由插件创建的主动聊天任务。';
             }
 
-            const isBoundIm = Boolean(described?.botId);
-            const hasImSignal = hasImSignalInAgent(assembly?.agent);
-            const isProtectedWs = isConfiguredProtectedWorkspace(ws, cfg.fileGuard);
-            const turnKind = classifyCurrentTurn(assembly?.agent);
-
-            // Strictly stay silent on non-IM desktop conversations in unrelated workspaces
-            const inImScope = isBoundIm
-              || hasImSignal
-              || (isProtectedWs && (turnKind === 'proactive' || cfg.fallbackTarget.enabled));
             if (!inImScope) return '';
 
-            if (isBoundIm || isProtectedWs) {
-              applyFileGuard(cfg.fileGuard, ws);
-            }
-
-            const turnKey = getTurnKey(sessionId ?? 'no-session', assembly?.agent);
-
-            if (turnKind === 'user' && (isBoundIm || hasImSignal)) {
-              proactiveTracker.onUserTurn();
-            }
+            if (isBoundIm && ws && sessionId) boundWorkspaces.set(sessionId, ws);
+            if (cfg.fileGuard.enabled && (isBoundIm || isProtectedWs)) refreshFileGuard(cfg);
 
             const lines = [];
 
             if (described?.botId && cfg.sessionSwitchGuard?.enabled && cfg.sessionSwitchGuard?.handoffPendingNotice) {
-              const handoffTasks = supersededTracker.consumeHandoffNotices(described.botId, described.conversationKey);
-              if (handoffTasks.length > 0) {
-                const descList = handoffTasks
+              const notice = supersededTracker.getHandoffNotice(described.botId, described.conversationKey);
+              if (notice) {
+                handoffTurns.set(turnKey, notice);
+                const descList = notice.tasks
                   .map((t) => `「${t.title}」${t.scheduledAt ? `（${t.scheduledAt}）` : ''}`)
                   .join('、');
                 lines.push(
@@ -1546,20 +1773,22 @@ export function createCompanionPlugin({
 
             if (cfg.fileGuard.enabled && (isBoundIm || isProtectedWs)) {
               lines.push(
-                `核心文件只读锁已开启：${cfg.fileGuard.protectedFiles.join('、')} 已被系统锁定为只读，严禁修改，所有新记忆请写入 记忆.md 或 日记/。`,
+                `核心文件只读锁已开启：请保护 ${cfg.fileGuard.protectedFiles.join('、')}，把新记忆写入 记忆.md 或 日记/。`,
               );
             }
 
             if (cfg.proactiveGuard.enabled) {
+              const scope = proactiveTracker.scopeForTurn(turnKey) ?? scopeForSession(sessionId, described);
               if (turnKind === 'proactive') {
-                const check = proactiveTracker.checkOrCommitProactive(turnKey, cfg.proactiveGuard, { commit: true });
+                const check = proactiveTracker.checkOrCommitProactive(turnKey, cfg.proactiveGuard, { scope });
                 if (!check.allowed) {
                   lines.push(
                     `【主动消息熔断已触发（${check.reason}）】主人尚未回复、处于冷却期或正在睡眠免打扰时段，本轮请不要再定新的主动提醒。`,
                   );
+                  return lines.join('\n');
                 }
               }
-              const st = proactiveTracker.getState();
+              const st = proactiveTracker.getState(scope, sessionId);
               const cooldownH = (cfg.proactiveGuard.cooldownMinutes / 60).toFixed(1).replace(/\.0$/, '');
               const suggestedNextTs = computeNextProactiveTimestamp(nowFn(), cfg.proactiveGuard, random);
               const suggestedTimeStr = beijingDateParts(suggestedNextTs).formatted;
@@ -1575,16 +1804,18 @@ export function createCompanionPlugin({
                 const roundNote = avoidRound
                   ? `（请直接照填零头时间 ${suggestedTimeStr}，严禁自行四舍五入成 :00 / :15 / :30 / :45 / :50 等整点或整五分）`
                   : '';
-                const autoRemind = cfg.proactiveGuard.autoRemindWhenEmpty !== false;
+                const autoRemind = autoScheduleEnabled(cfg) && (isBoundIm || cfg.fallbackTarget.enabled);
+                const cachedCheck = activeScheduleChecks.get(agent);
                 const activeSchedules = autoRemind && sessionId
                   ? readActiveSchedulesForSession(sessionId, scheduleFilePath)
+                    ?? (cachedCheck?.turnKey === turnKey ? cachedCheck.schedules : null)
                   : null;
                 if (autoRemind && activeSchedules && activeSchedules.length === 0) {
                   lines.push(
                     `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；每隔约 ${cooldownH} 小时可主动找他一次。`,
                   );
                   lines.push(
-                    `【当前无待触发主动提醒】你手里目前有 0 个待触发的主动定时任务！为避免聊完冷场断链，请在本轮顺手调用 schedule_create 悄悄定一个北京时间 ${suggestedTimeStr} 的单次主动聊天提醒${quietNote}${roundNote}，也不要在聊天里提定时器的事。`,
+                    '【当前无待触发主动提醒】请调用 im_schedule_proactive 安排一条单次主动聊天提醒（可顺手传一句简短的 topic 话题备忘，不传也可以，时间会自动选好非整点）。用户明确要求的提醒仍使用 DSH 的普通定时工具。',
                   );
                 } else if (autoRemind && activeSchedules && activeSchedules.length > 0) {
                   lines.push(
@@ -1599,7 +1830,8 @@ export function createCompanionPlugin({
             }
 
             const activeChannel = described?.channel ?? cfg.fallbackTarget.preferredChannel;
-            if (cfg.multiBubble.enabled && channelAllowed(activeChannel, cfg.multiBubble.channels)) {
+            const canSendBubbles = isBoundIm ? draftTargetFromConversation(described) : cfg.fallbackTarget.enabled;
+            if (cfg.multiBubble.enabled && canSendBubbles && channelAllowed(activeChannel, cfg.multiBubble.channels)) {
               lines.push(
                 `IM 分气泡发送已开启：真人聊天节奏有长有短，请随语境自然变化条数——随口接一句或简短回应时直接发 1 条（不调 im_send_bubbles）；顺口补一句或轻转折时发 2 条（im_send_bubbles 发 1 句 + 正常回复 1 句）；聊开心、撒娇或吐槽时再发 3～${cfg.multiBubble.maxBubblesPerTurn + 1} 条（严禁机械地每轮都固定发 3 条！）。只要决定发多句短话，就必须用 im_send_bubbles 拆成独立气泡，严禁用空行（\\n\\n）把多句话塞进同一个气泡里，也不要重复 im_send_bubbles 已发过的句子；im_send_bubbles 属于正常打字动作，不是干活工具。`,
               );
@@ -1627,8 +1859,10 @@ export function createCompanionPlugin({
               }
             }
 
-            if (cfg.qqFaceHint?.enabled !== false) {
-              const faceHint = buildQqFaceHint(latestUserMessageTextOf(assembly?.agent));
+            const inQq = described?.channel === 'qq' || (!described?.botId
+              && currentTurnMessages(agent, claimedInputs.get(agent)).some((msg) => /^qq-/i.test(msg?.source?.rpcId ?? '')));
+            if (cfg.qqFaceHint?.enabled !== false && inQq) {
+              const faceHint = buildQqFaceHint(latestUserMessageTextOf(agent, claimedInputs.get(agent)));
               if (faceHint) {
                 lines.push(faceHint);
               }

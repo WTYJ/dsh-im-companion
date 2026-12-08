@@ -93,13 +93,14 @@ export function extractQqFaceNames(text) {
 }
 
 export function buildQqFaceHint(text) {
-  const names = extractQqFaceNames(text);
-  if (names.length === 0) return null;
-  const parts = names.map((faceName) => {
-    const meaning = QQ_FACE_GLOSSARY[faceName];
-    return meaning
-      ? `「${faceName}」＝${meaning}`
-      : `「${faceName}」＝QQ 默认小黄脸情绪图标（只代表聊天时的情绪或语气，不是字面动作/物品）`;
-  });
-  return `【QQ 表情语境提示】用户本条消息附带了 QQ 默认小黄脸：${parts.join('；')}。请把它当作情绪和语气自然结合上下文接话，严禁望文生义把表情名字当成现实里真的在做的事或物品！`;
+  const allNames = extractQqFaceNames(text);
+  if (allNames.length === 0) return null;
+  const knownNames = allNames.filter((name) => Object.hasOwn(QQ_FACE_GLOSSARY, name));
+  const hasUnknown = knownNames.length < allNames.length;
+  if (knownNames.length === 0) {
+    return '【QQ 表情语境提示】用户本条消息附带了【表情: ...】格式的 QQ 默认小黄脸表情（非字面文字）。请仅把它当作情绪和语气自然结合上下文接话，严禁望文生义把表情名字当成现实里真的在做的事或物品！';
+  }
+  const parts = knownNames.map((name) => `「${name}」＝${QQ_FACE_GLOSSARY[name]}`);
+  const unknownNote = hasUnknown ? '，另外还包含其他词典外【表情: ...】小黄脸表情标签' : '';
+  return `【QQ 表情语境提示】用户本条消息附带了 QQ 默认小黄脸：${parts.join('；')}${unknownNote}。请把它们当作情绪和语气自然结合上下文接话，严禁望文生义把表情名字当成现实里真的在做的事或物品！`;
 }

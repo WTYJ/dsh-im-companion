@@ -77,6 +77,23 @@ export function draftTargetFromConversation(described) {
       const group = /^group:(\d{5,32}(?:-\d{1,32})?@g\.us)$/.exec(key);
       return group ? { kind: 'group', route: { jid: group[1] } } : null;
     }
+    case 'imessage': {
+      const guid = key.startsWith('direct:') ? key.slice('direct:'.length) : '';
+      if (guid.length > 512 || guid.trim() !== guid || /[\u0000-\u001f\u007f]/u.test(guid)) return null;
+      return /^(?:iMessage|any);-;[^;]+$/u.test(guid)
+        ? { kind: 'user', route: { chatGuid: guid } }
+        : null;
+    }
+    case 'matrix': {
+      const matrixKey = key.replace(/^(direct|group):/, '');
+      const dm = /^dm:(@[A-Za-z0-9._=\-/+]+:[A-Za-z0-9.-]+(?::\d{1,5})?)$/.exec(matrixKey);
+      if (dm) return { kind: 'dm', route: { userId: dm[1] } };
+      const room = /^room:([!#][^:$\s]+:[A-Za-z0-9.-]+(?::\d{1,5})?)(?:\$(\$[^\s]+))?$/u.exec(matrixKey);
+      if (!room) return null;
+      return room[2] === undefined
+        ? { kind: 'room', route: { roomId: room[1] } }
+        : { kind: 'thread', route: { roomId: room[1], threadId: room[2] } };
+    }
     default:
       return null;
   }

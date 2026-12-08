@@ -44,7 +44,7 @@ export function toBeijingDateParts(ts = Date.now()) {
 }
 
 export function formatIsoDate({ year, month, day }) {
-  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
 export function addDaysIso(isoDate, deltaDays) {
@@ -54,9 +54,7 @@ export function addDaysIso(isoDate, deltaDays) {
 }
 
 export function diffDaysIso(fromIso, toIso) {
-  const [y1, m1, d1] = fromIso.split('-').map(Number);
-  const [y2, m2, d2] = toIso.split('-').map(Number);
-  return Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / 86400000);
+  return Math.round((Date.parse(toIso) - Date.parse(fromIso)) / 86_400_000);
 }
 
 export function getChineseLunarParts(isoDate) {
@@ -184,6 +182,8 @@ export function resolveNextSolarOccurrence(raw, todayIso) {
       month: Number(fullMatch[2]),
       day: Number(fullMatch[3]),
     });
+    const date = new Date(iso);
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== iso) return null;
     const daysUntil = diffDaysIso(todayIso, iso);
     if (daysUntil < 0) return null;
     return { dateIso: iso, daysUntil, note: '', recurring: false };

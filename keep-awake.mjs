@@ -93,6 +93,8 @@ export function createKeepAwakeManager({
   let lastError = null;
   let label = null;
   let sleepDisplayTimer = null;
+  let sleepDisplayStatus = null;
+  let sleepDisplayRequest = 0;
 
   const cancelPendingSleepDisplay = () => {
     if (sleepDisplayTimer !== null) {
@@ -102,6 +104,9 @@ export function createKeepAwakeManager({
         // ignore timer clear errors
       }
       sleepDisplayTimer = null;
+      if (sleepDisplayStatus?.scheduled) {
+        sleepDisplayStatus = { ...sleepDisplayStatus, ok: false, scheduled: false, error: 'cancelled' };
+      }
     }
   };
 
@@ -161,10 +166,11 @@ export function createKeepAwakeManager({
         logger?.warn?.(`[dsh-im-companion] keep-awake process error: ${lastError}`);
       });
 
-      proc?.on?.('exit', () => {
+      proc?.on?.('exit', (code, signal) => {
         if (child === proc) {
           child = null;
           activeKey = null;
+          lastError = `Keep-awake process exited (${signal ?? code})`;
         }
       });
 
@@ -198,57 +204,38 @@ export function createKeepAwakeManager({
 
     cancelPendingSleepDisplay();
 
-    const runCommand = () => {
-      const proc = spawnFn(spec.command, spec.args, {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      proc?.on?.('error', (err) => {
-        logger?.warn?.(`[dsh-im-companion] sleep-display process error: ${String(err?.message ?? err)}`);
-      });
-      proc?.unref?.();
-    };
-
-    if (clampedDelay <= 0) {
+    const request = ++sleepDisplayRequest;
+    const runCommand = () => new Promise((resolve) => {
       try {
-        runCommand();
-        return {
-          ok: true,
-          scheduled: false,
-          delayMs: 0,
-          method: spec.label,
-          error: null,
-        };
+        const proc = spawnFn(spec.command, spec.args, { stdio: 'ignore', windowsHide: true, timeout: 10_000 });
+        proc.once('error', (err) => resolve(String(err?.message ?? err)));
+        proc.once('exit', (code, signal) => resolve(code === 0 ? null : `Display sleep command exited (${signal ?? code})`));
       } catch (err) {
-        const message = String(err?.message ?? err);
-        logger?.warn?.(`[dsh-im-companion] failed to trigger display sleep: ${message}`);
-        return {
-          ok: false,
-          scheduled: false,
-          delayMs: 0,
-          method: spec.label,
-          error: message,
-        };
+        resolve(String(err?.message ?? err));
       }
-    }
+    }).then((error) => {
+      if (error) logger?.warn?.(`[dsh-im-companion] failed to trigger display sleep: ${error}`);
+      const outcome = { ok: error === null, scheduled: false, delayMs: clampedDelay, method: spec.label, error };
+      if (request === sleepDisplayRequest) sleepDisplayStatus = outcome;
+      return outcome;
+    });
+
+    if (clampedDelay === 0) return runCommand();
 
     sleepDisplayTimer = setTimeoutFn(() => {
       sleepDisplayTimer = null;
-      try {
-        runCommand();
-      } catch (err) {
-        logger?.warn?.(`[dsh-im-companion] failed to trigger display sleep: ${String(err?.message ?? err)}`);
-      }
+      void runCommand();
     }, clampedDelay);
     sleepDisplayTimer?.unref?.();
 
-    return {
+    sleepDisplayStatus = {
       ok: true,
       scheduled: true,
       delayMs: clampedDelay,
       method: spec.label,
       error: null,
     };
+    return sleepDisplayStatus;
   };
 
   const getStatus = () => ({
@@ -259,6 +246,7 @@ export function createKeepAwakeManager({
     method: label ?? buildKeepAwakeCommand({ platform, pid })?.label ?? null,
     pid: child?.pid ?? null,
     error: lastError,
+    sleepDisplay: sleepDisplayStatus,
   });
 
   return {

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sanitizeDiaryDirName } from './diary.mjs';
 
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url));
 
@@ -75,10 +76,18 @@ export const DEFAULT_CONFIG = Object.freeze({
     fileName: '重要日子.md',
     windowDays: 30,
   }),
+  diaryGuard: Object.freeze({
+    enabled: true,
+    dirName: '日记',
+    cutoffHour: 4,
+    lookbackDays: 3,
+    remindOnGoodnight: true,
+  }),
   sessionSwitchGuard: Object.freeze({
     enabled: true,
     blockFallbackDelivery: true,
     handoffPendingNotice: true,
+    autoCleanOldSchedules: true,
   }),
 });
 
@@ -118,6 +127,7 @@ export function normalizeConfig(raw = {}) {
   const fg = mergeSection(DEFAULT_CONFIG.fileGuard, src.fileGuard);
   const ka = mergeSection(DEFAULT_CONFIG.keepAwake, src.keepAwake);
   const idates = mergeSection(DEFAULT_CONFIG.importantDates, src.importantDates);
+  const dg = mergeSection(DEFAULT_CONFIG.diaryGuard, src.diaryGuard);
   const ssg = mergeSection(DEFAULT_CONFIG.sessionSwitchGuard, src.sessionSwitchGuard);
 
   const channels = Array.isArray(mb.channels)
@@ -211,10 +221,18 @@ export function normalizeConfig(raw = {}) {
         : DEFAULT_CONFIG.importantDates.fileName,
       windowDays: Math.floor(numOr(idates.windowDays, DEFAULT_CONFIG.importantDates.windowDays, { min: 1, max: 120 })),
     },
+    diaryGuard: {
+      enabled: boolOr(dg.enabled, DEFAULT_CONFIG.diaryGuard.enabled),
+      dirName: sanitizeDiaryDirName(dg.dirName, DEFAULT_CONFIG.diaryGuard.dirName),
+      cutoffHour: Math.floor(numOr(dg.cutoffHour, DEFAULT_CONFIG.diaryGuard.cutoffHour, { min: 0, max: 8 })),
+      lookbackDays: Math.floor(numOr(dg.lookbackDays, DEFAULT_CONFIG.diaryGuard.lookbackDays, { min: 1, max: 7 })),
+      remindOnGoodnight: boolOr(dg.remindOnGoodnight, DEFAULT_CONFIG.diaryGuard.remindOnGoodnight),
+    },
     sessionSwitchGuard: {
       enabled: boolOr(ssg.enabled, DEFAULT_CONFIG.sessionSwitchGuard.enabled),
       blockFallbackDelivery: boolOr(ssg.blockFallbackDelivery, DEFAULT_CONFIG.sessionSwitchGuard.blockFallbackDelivery),
       handoffPendingNotice: boolOr(ssg.handoffPendingNotice, DEFAULT_CONFIG.sessionSwitchGuard.handoffPendingNotice),
+      autoCleanOldSchedules: boolOr(ssg.autoCleanOldSchedules, DEFAULT_CONFIG.sessionSwitchGuard.autoCleanOldSchedules),
     },
   };
 }
@@ -236,6 +254,7 @@ export function resolveLiveConfig(baseConfig) {
       fileGuard: mergeSection(baseConfig.fileGuard, raw.fileGuard),
       keepAwake: mergeSection(baseConfig.keepAwake, raw.keepAwake),
       importantDates: mergeSection(baseConfig.importantDates, raw.importantDates),
+      diaryGuard: mergeSection(baseConfig.diaryGuard, raw.diaryGuard),
       sessionSwitchGuard: mergeSection(baseConfig.sessionSwitchGuard, raw.sessionSwitchGuard),
       configFile: baseConfig.configFile,
     });

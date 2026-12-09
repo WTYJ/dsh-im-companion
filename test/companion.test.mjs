@@ -34,6 +34,7 @@ import { draftTargetFromConversation } from '../route.mjs';
 import { buildKeepAwakeCommand, buildSleepDisplayCommand, createKeepAwakeManager } from '../keep-awake.mjs';
 import { parseImportantDatesMarkdown, resolveNextLunarOccurrence, resolveNextSolarOccurrence, scanImportantDates } from '../lunar.mjs';
 import { buildQqFaceHint, extractQqFaceNames } from '../qq-face.mjs';
+import { buildDiaryGuardHint, diaryDateOf, sanitizeDiaryDirName } from '../diary.mjs';
 import { PROACTIVE_MARKER, proactiveScope } from '../proactive.mjs';
 
 const ownerConnection = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
@@ -1839,4 +1840,305 @@ test('qqFaceHint injects on-demand semantic context for QQ faces, respects switc
   );
   const imOff = promptsOff[0].text({ agent: { session: { id: 'qq-s1', events: step1Events } } });
   assert.doesNotMatch(imOff, /QQ 表情语境提示/);
+});
+
+test('diaryGuard detects missing chatted diary days across /new, reminds on goodnight, respects switch and desktop isolation', () => {
+  // 1. Overnight cutoff (04:00) & host-DST independence
+  const prevTz = process.env.TZ;
+  try {
+    process.env.TZ = 'America/New_York';
+    // 2026-12-09 03:30 +08:00 -> belongs to 2026-12-08
+    assert.equal(diaryDateOf(Date.parse('2026-12-08T19:30:00Z'), 4), '2026-12-08');
+    // 2026-12-09 04:05 +08:00 -> belongs to 2026-12-09
+    assert.equal(diaryDateOf(Date.parse('2026-12-08T20:05:00Z'), 4), '2026-12-09');
+  } finally {
+    if (prevTz === undefined) delete process.env.TZ;
+    else process.env.TZ = prevTz;
+  }
+  assert.equal(sanitizeDiaryDirName('../etc', '日记'), '日记');
+  assert.equal(sanitizeDiaryDirName('/tmp/x', '日记'), '日记');
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-im-diary-'));
+  try {
+    const ws = join(dir, 'ws');
+    const diaryDir = join(ws, '日记');
+    mkdirSync(diaryDir, { recursive: true });
+    writeFileSync(join(diaryDir, '2026-12-07.md'), '# 2026-12-07\n聊了点日常。\n', 'utf8');
+
+    const cfgFile = join(dir, 'companion-settings.json');
+    let now = Date.parse('2026-12-08T06:00:00Z'); // 2026-12-08 14:00 +08:00
+    const prompts = [];
+    const handlers = new Map();
+    const plugin = createCompanionPlugin({
+      nowFn: () => now,
+      keepAwakeFactory: () => ({
+        apply: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+        stop: () => {},
+        getStatus: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+      }),
+    });
+    plugin.apply(
+      {
+        dshIm: {
+          describeConversationSync(sid) {
+            if (sid === 'im-old' || sid === 'im-new') {
+              return { botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' };
+            }
+            return null;
+          },
+        },
+        on(evt, fn) {
+          const list = handlers.get(evt) ?? [];
+          list.push(fn);
+          handlers.set(evt, list);
+          return () => {};
+        },
+        tools: { register() {} },
+        systemPrompt: { context(p) { prompts.push(p); } },
+      },
+      { configFile: cfgFile, fileGuard: { enabled: false }, diaryGuard: { enabled: true, cutoffHour: 4, lookbackDays: 3 } },
+    );
+
+    // Day 1 (2026-12-08 14:00 +08:00): real IM user chat arrives, recorded in diary-activity.json
+    const day1Prompt = prompts[0].text({
+      agent: {
+        workspace: ws,
+        session: {
+          id: 'im-old',
+          events: [{ type: 'user/message', time: now, data: { source: { kind: 'user', rpcId: 'qq-1' }, content: '午饭吃了面' } }],
+        },
+      },
+    });
+    // 12-07 already exists, 12-06 had NO chat activity -> zero false positives!
+    assert.doesNotMatch(day1Prompt, /日记漏写提醒/);
+    assert.doesNotMatch(day1Prompt, /睡前日记提醒/);
+
+    // Same night (2026-12-09 01:30 +08:00, still 2026-12-08 under 04:00 cutoff): user says goodnight
+    now = Date.parse('2026-12-08T17:30:00Z');
+    const goodnightPrompt = prompts[0].text({
+      agent: {
+        workspace: ws,
+        session: {
+          id: 'im-old',
+          events: [{ type: 'user/message', time: now, data: { source: { kind: 'user', rpcId: 'qq-2' }, content: '晚安我去睡啦' } }],
+        },
+      },
+    });
+    assert.match(goodnightPrompt, /睡前日记提醒/);
+    assert.match(goodnightPrompt, /日记\/2026-12-08\.md/);
+
+    // Day 2 (2026-12-09 15:00 +08:00): user ran /new (brand-new session with empty past events!)
+    // Persisted diary-activity.json still catches that 2026-12-08 had chats and is missing!
+    now = Date.parse('2026-12-09T07:00:00Z');
+    const newSessionPrompt = prompts[0].text({
+      agent: {
+        workspace: ws,
+        session: {
+          id: 'im-new',
+          events: [{ type: 'user/message', time: now, data: { source: { kind: 'user', rpcId: 'qq-3' }, content: '刚醒' } }],
+        },
+      },
+    });
+    assert.match(newSessionPrompt, /日记漏写提醒/);
+    assert.match(newSessionPrompt, /日记\/2026-12-08\.md/);
+
+    // Once 2026-12-08.md is written, the reminder disappears immediately on the next turn
+    writeFileSync(join(diaryDir, '2026-12-08.md'), '# 2026-12-08\n补好了。\n', 'utf8');
+    const afterBackfill = prompts[0].text({
+      agent: {
+        workspace: ws,
+        session: {
+          id: 'im-new',
+          events: [{ type: 'user/message', time: now, data: { source: { kind: 'user', rpcId: 'qq-4' }, content: '下午干嘛' } }],
+        },
+      },
+    });
+    assert.doesNotMatch(afterBackfill, /日记漏写提醒/);
+
+    // Non-IM desktop session stays 100% silent even if it has a diary folder and says goodnight
+    const desktopPrompt = prompts[0].text({
+      agent: {
+        workspace: ws,
+        session: {
+          id: 'desktop-coding-1',
+          events: [{ type: 'user/message', time: now, data: { source: { kind: 'user' }, content: '晚安' } }],
+        },
+      },
+    });
+    assert.equal(desktopPrompt, '');
+
+    // Workspace without 日记/ directory stays completely silent
+    const noDiaryWs = join(dir, 'no-diary-ws');
+    mkdirSync(noDiaryWs, { recursive: true });
+    assert.equal(
+      buildDiaryGuardHint({
+        workspaceDir: noDiaryWs,
+        config: { enabled: true, dirName: '日记', cutoffHour: 4, lookbackDays: 3, remindOnGoodnight: true },
+        nowMs: now,
+        latestUserText: '晚安',
+        recordedDays: new Set(['2026-12-08']),
+      }),
+      null,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sessionSwitchGuard auto-cleans unbound session residual schedules after snapshotting handoff notice', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-im-autoclean-'));
+  try {
+    const schedPath = join(dir, 'schedule.json');
+    writeFileSync(schedPath, JSON.stringify({
+      tables: {
+        tasks: {
+          't-old-alarm': {
+            status: 'active',
+            target: { kind: 'session', sessionId: 'old-sess' },
+            record: { id: 't-old-alarm', title: '明早交实验报告', scheduledAt: '2026-12-10T01:00:00Z' },
+          },
+          't-other': {
+            status: 'active',
+            target: { kind: 'session', sessionId: 'other-sess' },
+            record: { id: 't-other', title: '别动其他会话', scheduledAt: '2026-12-10T02:00:00Z' },
+          },
+        },
+      },
+    }), 'utf8');
+
+    // 1. Primary path: stopSessionTasks() is called after handoff snapshot
+    const stoppedSessions = [];
+    const handlers = new Map();
+    const prompts = [];
+    const plugin1 = createCompanionPlugin({
+      scheduleFilePath: schedPath,
+      keepAwakeFactory: () => ({
+        apply: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+        stop: () => {},
+        getStatus: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+      }),
+    });
+    plugin1.apply(
+      {
+        schedule: {
+          async stopSessionTasks(sid) {
+            stoppedSessions.push(sid);
+          },
+        },
+        dshIm: {
+          describeConversationSync(sid) {
+            return sid === 'new-sess' ? { botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' } : null;
+          },
+        },
+        on(evt, fn) {
+          const list = handlers.get(evt) ?? [];
+          list.push(fn);
+          handlers.set(evt, list);
+          return () => {};
+        },
+        tools: { register() {} },
+        systemPrompt: { context(p) { prompts.push(p); } },
+      },
+      { configFile: false, fileGuard: { enabled: false }, sessionSwitchGuard: { enabled: true, autoCleanOldSchedules: true } },
+    );
+
+    for (const fn of handlers.get('dsh-im/session-unbind') ?? []) {
+      fn({ sessionId: 'old-sess', botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(stoppedSessions, ['old-sess']);
+
+    const newPrompt = prompts[0].text({
+      agent: { session: { id: 'new-sess', events: [{ type: 'user/message', data: { source: { kind: 'user' }, content: '嗨' } }] } },
+    });
+    assert.match(newPrompt, /新会话提醒交接/);
+    assert.match(newPrompt, /明早交实验报告/);
+
+    // 2. Fallback path: scheduleFilePath is null, schedule only provides list() + edit()
+    const deletedCalls = [];
+    const handlers2 = new Map();
+    const prompts2 = [];
+    const plugin2 = createCompanionPlugin({
+      scheduleFilePath: null,
+      keepAwakeFactory: () => ({
+        apply: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+        stop: () => {},
+        getStatus: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+      }),
+    });
+    plugin2.apply(
+      {
+        schedule: {
+          async list() {
+            return {
+              items: [
+                { id: 't-1', title: '旧会话提醒', scheduledAt: '2026-12-10T03:00:00Z', target: { kind: 'session', sessionId: 'old-2' } },
+                { id: 't-2', title: '无关会话', scheduledAt: '2026-12-10T04:00:00Z', target: { kind: 'session', sessionId: 'other-2' } },
+              ],
+              total: 2,
+            };
+          },
+          async edit(req) {
+            deletedCalls.push(req);
+            return { id: req.id, deleted: true };
+          },
+        },
+        dshIm: {
+          describeConversationSync(sid) {
+            return sid === 'new-2' ? { botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U2' } : null;
+          },
+        },
+        on(evt, fn) {
+          const list = handlers2.get(evt) ?? [];
+          list.push(fn);
+          handlers2.set(evt, list);
+          return () => {};
+        },
+        tools: { register() {} },
+        systemPrompt: { context(p) { prompts2.push(p); } },
+      },
+      { configFile: false, fileGuard: { enabled: false }, sessionSwitchGuard: { enabled: true, autoCleanOldSchedules: true } },
+    );
+
+    for (const fn of handlers2.get('dsh-im/session-unbind') ?? []) {
+      fn({ sessionId: 'old-2', botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U2' });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(deletedCalls, [{ id: 't-1', action: 'delete' }]);
+    const newPrompt2 = prompts2[0].text({
+      agent: { session: { id: 'new-2', events: [{ type: 'user/message', data: { source: { kind: 'user' }, content: '嗨' } }] } },
+    });
+    assert.match(newPrompt2, /新会话提醒交接/);
+    assert.match(newPrompt2, /旧会话提醒/);
+
+    // 3. Switch off -> does NOT clean schedules
+    const stoppedOff = [];
+    const handlers3 = new Map();
+    plugin1.apply(
+      {
+        schedule: {
+          async stopSessionTasks(sid) {
+            stoppedOff.push(sid);
+          },
+        },
+        dshIm: { describeConversationSync: () => null },
+        on(evt, fn) {
+          const list = handlers3.get(evt) ?? [];
+          list.push(fn);
+          handlers3.set(evt, list);
+          return () => {};
+        },
+        tools: { register() {} },
+        systemPrompt: { context() {} },
+      },
+      { configFile: false, fileGuard: { enabled: false }, sessionSwitchGuard: { enabled: true, autoCleanOldSchedules: false } },
+    );
+    for (const fn of handlers3.get('dsh-im/session-unbind') ?? []) {
+      fn({ sessionId: 'old-off', botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U3' });
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(stoppedOff, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

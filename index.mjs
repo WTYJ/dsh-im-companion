@@ -16,6 +16,7 @@ import {
 import { draftTargetFromConversation } from './route.mjs';
 import { createKeepAwakeManager } from './keep-awake.mjs';
 import { scanImportantDates } from './lunar.mjs';
+import { buildDiaryGuardHint, createDiaryActivityTracker } from './diary.mjs';
 import { buildQqFaceHint } from './qq-face.mjs';
 import {
   createProactiveStateTracker, isManagedProactiveMessage, PROACTIVE_MARKER,
@@ -278,6 +279,11 @@ export function detectBubbleCountMonotony(agent, { streakLength = 3 } = {}) {
 function stateFilePathFrom(baseConfig) {
   if (!baseConfig?.configFile) return null;
   return join(dirname(baseConfig.configFile), 'proactive-state.json');
+}
+
+function diaryActivityFilePathFrom(baseConfig) {
+  if (!baseConfig?.configFile) return null;
+  return join(dirname(baseConfig.configFile), 'diary-activity.json');
 }
 
 export { createProactiveStateTracker };
@@ -545,6 +551,7 @@ export function saveLiveConfig(baseConfig, patch = {}, syncFileGuard = applyFile
     fileGuard: { ...current.fileGuard, ...(patch?.fileGuard ?? {}) },
     keepAwake: { ...current.keepAwake, ...(patch?.keepAwake ?? {}) },
     importantDates: { ...current.importantDates, ...(patch?.importantDates ?? {}) },
+    diaryGuard: { ...current.diaryGuard, ...(patch?.diaryGuard ?? {}) },
     sessionSwitchGuard: { ...current.sessionSwitchGuard, ...(patch?.sessionSwitchGuard ?? {}) },
     configFile: baseConfig.configFile ?? false,
   });
@@ -561,6 +568,7 @@ export function saveLiveConfig(baseConfig, patch = {}, syncFileGuard = applyFile
       fileGuard: next.fileGuard,
       keepAwake: next.keepAwake,
       importantDates: next.importantDates,
+      diaryGuard: next.diaryGuard,
       sessionSwitchGuard: next.sessionSwitchGuard,
     };
     writeFileSync(baseConfig.configFile, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
@@ -669,7 +677,7 @@ function mountSettingsHttp(
  * Observe completed scheduled replies and incoming user replies.
  */
 export function installSessionEventObserver(eventCtx, proactiveTracker, getConfig, {
-  isImSession = null, scopeForSession, onTurnEnd,
+  isImSession = null, scopeForSession, onTurnEnd, onUserImActivity,
 } = {}) {
   if (typeof eventCtx?.on !== 'function') return null;
   const turnStates = new Map();
@@ -723,6 +731,7 @@ export function installSessionEventObserver(eventCtx, proactiveTracker, getConfi
         if (cfg.enabled && cfg.proactiveGuard.enabled) {
           proactiveTracker.onUserTurn(scopeForSession?.(sessionId), sessionId);
         }
+        onUserImActivity?.(sessionId, session);
       }
       return;
     }
@@ -991,6 +1000,24 @@ export function createSupersededSessionTracker({
       }
       persist();
     },
+    recordHandoffTasks(payload, tasks) {
+      const sid = String(payload?.sessionId ?? '').trim();
+      const cKey = chatKeyOf(payload);
+      if (!sid || !cKey || !Array.isArray(tasks) || tasks.length === 0) return;
+      if (state.pendingHandoff[cKey]?.fromSessionId === sid && state.pendingHandoff[cKey]?.tasks?.length > 0) return;
+      const normalized = tasks.slice(0, 10).map((entry) => ({
+        id: String(entry?.id ?? entry?.record?.id ?? ''),
+        title: String(entry?.title ?? entry?.record?.title ?? '').trim() || '未命名提醒',
+        scheduledAt: entry?.scheduledAt ?? entry?.record?.scheduledAt ?? null,
+      }));
+      if (normalized.length === 0) return;
+      state.pendingHandoff[cKey] = {
+        fromSessionId: sid,
+        recordedAt: nowFn(),
+        tasks: normalized,
+      };
+      persist();
+    },
     markBound(payload) {
       const sid = String(payload?.sessionId ?? '').trim();
       if (!sid) return;
@@ -1012,14 +1039,79 @@ export function createSupersededSessionTracker({
   };
 }
 
+async function listActiveSchedulesFromService(schedule, sessionId) {
+  if (!sessionId || typeof schedule?.list !== 'function') return null;
+  try {
+    const found = [];
+    let offset = 0;
+    while (true) {
+      const page = await schedule.list({ active: true, limit: 50, offset });
+      if (!Array.isArray(page?.items) || !Number.isInteger(page.total)) return null;
+      found.push(...page.items.filter((item) => item?.target?.sessionId === sessionId));
+      offset += page.items.length;
+      if (offset >= page.total) return found;
+      if (page.items.length === 0) return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
 export function installSessionBindingGuard(
   eventCtx,
   supersededTracker,
   getConfig,
   logger,
-  { bindingCache = null, onUnbind = null } = {},
+  { bindingCache = null, onUnbind = null, getSchedule = () => null } = {},
 ) {
   if (typeof eventCtx?.on !== 'function') return null;
+
+  const cleanUnboundSchedules = async (payload) => {
+    const sid = String(payload?.sessionId ?? '').trim();
+    if (!sid || !supersededTracker.isSuperseded(sid)) return;
+    const schedule = getSchedule?.();
+    if (!schedule) return;
+    try {
+      let listed = null;
+      const needsHandoffFallback = !supersededTracker.getHandoffNotice(payload?.botId, payload?.conversationKey);
+      if (needsHandoffFallback && typeof schedule.list === 'function') {
+        listed = await listActiveSchedulesFromService(schedule, sid);
+        if (listed?.length > 0) {
+          supersededTracker.recordHandoffTasks(payload, listed);
+        }
+      }
+      const live = getConfig();
+      if (
+        !live?.enabled
+        || !live?.sessionSwitchGuard?.enabled
+        || live?.sessionSwitchGuard?.autoCleanOldSchedules === false
+        || !supersededTracker.isSuperseded(sid)
+      ) {
+        return;
+      }
+      if (typeof schedule.stopSessionTasks === 'function') {
+        await schedule.stopSessionTasks(sid);
+        logger?.info?.(`[${name}] stopped residual schedules for unbound session: ${sid}`);
+        return;
+      }
+      if (typeof schedule.edit === 'function' && typeof schedule.list === 'function') {
+        const items = listed ?? await listActiveSchedulesFromService(schedule, sid);
+        if (!Array.isArray(items) || items.length === 0) return;
+        let deleted = 0;
+        for (const item of items) {
+          const id = item?.id ?? item?.record?.id;
+          if (!id) continue;
+          const res = await schedule.edit({ id, action: 'delete' }, sid);
+          if (res?.deleted) deleted += 1;
+        }
+        if (deleted > 0) {
+          logger?.info?.(`[${name}] deleted ${deleted} residual schedule(s) for unbound session: ${sid}`);
+        }
+      }
+    } catch (err) {
+      logger?.warn?.(`[${name}] failed to clean residual schedules for ${sid}:`, err);
+    }
+  };
 
   const offUnbind = eventCtx.on('dsh-im/session-unbind', (payload) => {
     if (bindingCache && payload?.sessionId) {
@@ -1030,6 +1122,9 @@ export function installSessionBindingGuard(
     if (!cfg?.enabled || !cfg?.sessionSwitchGuard?.enabled) return;
     supersededTracker.markUnbound(payload);
     logger?.info?.(`[${name}] marked unbound session as superseded: ${payload?.sessionId ?? 'unknown'}`);
+    if (cfg.sessionSwitchGuard.autoCleanOldSchedules !== false) {
+      void cleanUnboundSchedules(payload);
+    }
   }, { global: true });
 
   const offBind = eventCtx.on('dsh-im/session-pre-bind', (payload) => {
@@ -1086,6 +1181,10 @@ export function createCompanionPlugin({
         scheduleFilePath,
         nowFn,
       });
+      const diaryActivityTracker = createDiaryActivityTracker({
+        stateFile: diaryActivityFilePathFrom(baseConfig),
+        nowFn,
+      });
       const keepAwakeManager = keepAwakeFactory({ logger });
 
       const getConfig = () => resolveLiveConfig(baseConfig);
@@ -1110,6 +1209,12 @@ export function createCompanionPlugin({
       const observerOptions = {
         isImSession: isImSessionForObserver,
         scopeForSession,
+        onUserImActivity(sessionId, session) {
+          const cfg = getConfig();
+          if (!cfg.enabled || !cfg.diaryGuard?.enabled) return;
+          const sessWs = session?.workspace ?? session?.cwd ?? session?.header?.cwd ?? boundWorkspaces.get(sessionId) ?? null;
+          if (sessWs) diaryActivityTracker.recordActivity(sessWs, cfg.diaryGuard.cutoffHour);
+        },
         onTurnEnd(turnKey, completed) {
           bubbleTurns.delete(turnKey);
           const notice = handoffTurns.get(turnKey);
@@ -1166,6 +1271,7 @@ export function createCompanionPlugin({
         installSessionEventObserver(ctx, proactiveTracker, getConfig, observerOptions);
         const disposeBindingGuard = installSessionBindingGuard(ctx, supersededTracker, getConfig, logger, {
           bindingCache: sessionBindingCache,
+          getSchedule: () => activeSchedule,
           onUnbind(sessionId) {
             fallbackScopes.delete(sessionId);
             if (boundWorkspaces.delete(sessionId)) refreshFileGuard(getConfig());
@@ -1210,21 +1316,8 @@ export function createCompanionPlugin({
 
         const findActiveSchedules = async (sessionId) => {
           const stored = readActiveSchedulesForSession(sessionId, scheduleFilePath);
-          if (stored !== null || typeof activeSchedule?.list !== 'function') return stored;
-          try {
-            const found = [];
-            let offset = 0;
-            while (true) {
-              const page = await activeSchedule.list({ active: true, limit: 50, offset });
-              if (!Array.isArray(page?.items) || !Number.isInteger(page.total)) return null;
-              found.push(...page.items.filter((item) => item?.target?.sessionId === sessionId));
-              offset += page.items.length;
-              if (offset >= page.total) return found;
-              if (page.items.length === 0) return null;
-            }
-          } catch {
-            return null;
-          }
+          if (stored !== null) return stored;
+          return listActiveSchedulesFromService(activeSchedule, sessionId);
         };
 
         const sendBubblesTool = Object.freeze({
@@ -1785,7 +1878,24 @@ export function createCompanionPlugin({
                   lines.push(
                     `【主动消息熔断已触发（${check.reason}）】主人尚未回复、处于冷却期或正在睡眠免打扰时段，本轮请不要再定新的主动提醒。`,
                   );
-                  return lines.join('\n');
+                  if (cfg.diaryGuard?.enabled && ws) {
+              if (turnKind === 'user') {
+                diaryActivityTracker.recordActivity(ws, cfg.diaryGuard.cutoffHour);
+              }
+              const diaryHint = buildDiaryGuardHint({
+                workspaceDir: ws,
+                config: cfg.diaryGuard,
+                nowMs: nowFn(),
+                events: snapshotEventsOf(agent),
+                latestUserText: latestUserMessageTextOf(agent, claimedInputs.get(agent)),
+                recordedDays: diaryActivityTracker.getDays(ws),
+              });
+              if (diaryHint) {
+                lines.push(diaryHint);
+              }
+            }
+
+            return lines.join('\n');
                 }
               }
               const st = proactiveTracker.getState(scope, sessionId);
@@ -1888,6 +1998,23 @@ export function createCompanionPlugin({
                     `重要日子与农历助手已开启（今天北京时间 ${idResult.todayIso}，农历${idResult.todayLunarLabel}，来源「${idResult.fileName}」）：未来几天暂无进入提醒窗口的日子，需要精确换算农历或查近期生日/纪念日时请调用 im_list_important_dates，不要自己心算农历。`,
                   );
                 }
+              }
+            }
+
+            if (cfg.diaryGuard?.enabled && ws) {
+              if (turnKind === 'user') {
+                diaryActivityTracker.recordActivity(ws, cfg.diaryGuard.cutoffHour);
+              }
+              const diaryHint = buildDiaryGuardHint({
+                workspaceDir: ws,
+                config: cfg.diaryGuard,
+                nowMs: nowFn(),
+                events: snapshotEventsOf(agent),
+                latestUserText: latestUserMessageTextOf(agent, claimedInputs.get(agent)),
+                recordedDays: diaryActivityTracker.getDays(ws),
+              });
+              if (diaryHint) {
+                lines.push(diaryHint);
               }
             }
 

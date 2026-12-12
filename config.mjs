@@ -89,6 +89,11 @@ export const DEFAULT_CONFIG = Object.freeze({
     handoffPendingNotice: true,
     autoCleanOldSchedules: true,
   }),
+  toolErrorGuard: Object.freeze({
+    enabled: true,
+    inboundImageFormatGuard: true,
+    readBeforeEditHint: true,
+  }),
 });
 
 function isRecord(value) {
@@ -129,6 +134,7 @@ export function normalizeConfig(raw = {}) {
   const idates = mergeSection(DEFAULT_CONFIG.importantDates, src.importantDates);
   const dg = mergeSection(DEFAULT_CONFIG.diaryGuard, src.diaryGuard);
   const ssg = mergeSection(DEFAULT_CONFIG.sessionSwitchGuard, src.sessionSwitchGuard);
+  const teg = mergeSection(DEFAULT_CONFIG.toolErrorGuard, src.toolErrorGuard);
 
   const channels = Array.isArray(mb.channels)
     ? mb.channels.map((c) => String(c).trim().toLowerCase()).filter(Boolean)
@@ -234,6 +240,11 @@ export function normalizeConfig(raw = {}) {
       handoffPendingNotice: boolOr(ssg.handoffPendingNotice, DEFAULT_CONFIG.sessionSwitchGuard.handoffPendingNotice),
       autoCleanOldSchedules: boolOr(ssg.autoCleanOldSchedules, DEFAULT_CONFIG.sessionSwitchGuard.autoCleanOldSchedules),
     },
+    toolErrorGuard: {
+      enabled: boolOr(teg.enabled, DEFAULT_CONFIG.toolErrorGuard.enabled),
+      inboundImageFormatGuard: boolOr(teg.inboundImageFormatGuard, DEFAULT_CONFIG.toolErrorGuard.inboundImageFormatGuard),
+      readBeforeEditHint: boolOr(teg.readBeforeEditHint, DEFAULT_CONFIG.toolErrorGuard.readBeforeEditHint),
+    },
   };
 }
 
@@ -256,6 +267,7 @@ export function resolveLiveConfig(baseConfig) {
       importantDates: mergeSection(baseConfig.importantDates, raw.importantDates),
       diaryGuard: mergeSection(baseConfig.diaryGuard, raw.diaryGuard),
       sessionSwitchGuard: mergeSection(baseConfig.sessionSwitchGuard, raw.sessionSwitchGuard),
+      toolErrorGuard: mergeSection(baseConfig.toolErrorGuard, raw.toolErrorGuard),
       configFile: baseConfig.configFile,
     });
   } catch {
@@ -352,4 +364,31 @@ export function computeNextProactiveTimestamp(nowTs, guardConfig, random = Math.
     if (!isInQuietHours(bufferedTs, guardConfig)) targetTs = bufferedTs;
   }
   return guardConfig?.avoidRoundMinutes === false ? targetTs : avoidRoundMinute(targetTs, earliestTs, guardConfig, random);
+}
+
+/**
+ * Compute a proactive chat timestamp after the user explicitly says they are
+ * going to sleep. Jumps to `quietEnd` (+10..35m jitter) during night/morning
+ * hours even when `quietHoursEnabled` is off; falls back to ~3h+ for daytime naps.
+ */
+export function computeWakeUpProactiveTimestamp(nowTs, guardConfig, random = Math.random) {
+  const cooldownMin = guardConfig?.cooldownMinutes ?? 180;
+  const endMin = parseHhMmToMinutes(guardConfig?.quietEnd ?? '11:30');
+  const earliestTs = nowTs + 60 * 60_000;
+  let targetTs;
+  if (endMin !== null) {
+    const { minuteOfDay } = beijingDateParts(nowTs);
+    const rawDelta = (endMin - minuteOfDay + 24 * 60) % (24 * 60);
+    const deltaMinutes = rawDelta === 0 ? 24 * 60 : rawDelta;
+    if (deltaMinutes >= 120 && deltaMinutes <= 840) {
+      targetTs = nowTs + (deltaMinutes + 10 + Math.round(random() * 25)) * 60_000;
+    }
+  }
+  if (!Number.isFinite(targetTs)) {
+    const napMinutes = Math.max(180, cooldownMin) + 10 + Math.round(random() * 25);
+    targetTs = nowTs + napMinutes * 60_000;
+  }
+  return guardConfig?.avoidRoundMinutes === false
+    ? targetTs
+    : avoidRoundMinute(targetTs, earliestTs, { ...guardConfig, quietHoursEnabled: false }, random);
 }

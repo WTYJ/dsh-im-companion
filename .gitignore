@@ -3,6 +3,7 @@ AGENTS.md
 companion-settings.json
 proactive-state.json
 superseded-sessions.json
+diary-activity.json
 *.bak
 *.log
 .DS_Store

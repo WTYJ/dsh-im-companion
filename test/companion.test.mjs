@@ -27,6 +27,7 @@ import {
   computePreReplyPauseMs,
   computeTailPauseMs,
   computeTypingDelayMs,
+  computeWakeUpProactiveTimestamp,
   isInQuietHours,
   normalizeConfig,
 } from '../config.mjs';
@@ -35,6 +36,7 @@ import { buildKeepAwakeCommand, buildSleepDisplayCommand, createKeepAwakeManager
 import { parseImportantDatesMarkdown, resolveNextLunarOccurrence, resolveNextSolarOccurrence, scanImportantDates } from '../lunar.mjs';
 import { buildQqFaceHint, extractQqFaceNames } from '../qq-face.mjs';
 import { buildDiaryGuardHint, diaryDateOf, sanitizeDiaryDirName } from '../diary.mjs';
+import { buildInboundImageFormatHint, detectImageFormatFromBytes } from '../inbound-image.mjs';
 import { PROACTIVE_MARKER, proactiveScope } from '../proactive.mjs';
 
 const ownerConnection = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
@@ -82,8 +84,8 @@ function makeMockCtx({ described = null } = {}) {
       },
     },
     tools: {
-      register(def) {
-        tools.set(def.name, def);
+      register(def, opts) {
+        tools.set(def.name, opts?.when ? { ...def, when: opts.when } : def);
       },
     },
     systemPrompt: {
@@ -682,6 +684,10 @@ test('automatic scheduling creates one marked DSH task only after a confirmed em
   storeReadable = true;
   const calls = await Promise.all([tool.execute({}, { agent }), tool.execute({}, { agent })]);
   assert.equal(calls.filter((call) => call.scheduled).length, 1);
+  // Tool stays registered on IM session even while a schedule is active (avoids Step-1 unknown tool race on fire),
+  // while execute() still deduplicates safely and desktop sessions stay isolated.
+  assert.equal(await tool.when({ agent }), true);
+  assert.equal(await tool.when({ agent: { session: { id: 'desktop-other' } } }), false);
   assert.equal((await tool.execute({}, { agent })).scheduled, false);
   assert.equal(planned.length, 1);
   assert.equal(planned[0].timing.kind, 'at');
@@ -2141,4 +2147,196 @@ test('sessionSwitchGuard auto-cleans unbound session residual schedules after sn
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('toolErrorGuard catches inbound image magic-byte mismatches, injects read-before-edit hint, respects switches and desktop isolation', () => {
+  // 1. Magic byte sniffing unit checks
+  assert.equal(detectImageFormatFromBytes(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), 'jpeg');
+  assert.equal(detectImageFormatFromBytes(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), 'png');
+  assert.equal(detectImageFormatFromBytes(Buffer.from('GIF89a', 'ascii')), 'gif');
+  assert.equal(detectImageFormatFromBytes(Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'latin1')), 'webp');
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-im-img-guard-'));
+  try {
+    const ws = join(dir, 'ws');
+    const inboundDir = join(ws, '.dsh-im', 'inbound', '20261211-164119-test');
+    mkdirSync(inboundDir, { recursive: true });
+    // Mismatched file: .png extension but JPEG magic bytes
+    writeFileSync(join(inboundDir, '01-fake.png'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+    // Properly matching file: .jpg extension and JPEG magic bytes
+    writeFileSync(join(inboundDir, '02-real.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+
+    const makeFilesTag = (paths) => `<dsh_im_files>\n${JSON.stringify({
+      files: paths.map((p) => ({ name: p.split('/').pop(), path: p })),
+    })}\n</dsh_im_files>`;
+
+    // Direct helper: flags mismatched .png, ignores matching .jpg and path traversal attempts
+    const mismatchMsg = `请看这张图\n${makeFilesTag([
+      '.dsh-im/inbound/20261211-164119-test/01-fake.png',
+      '.dsh-im/inbound/20261211-164119-test/02-real.jpg',
+      '.dsh-im/inbound/../../outside.png',
+    ])}`;
+    const hint = buildInboundImageFormatHint(ws, mismatchMsg);
+    assert.match(hint, /入站图片格式防错提示/);
+    assert.match(hint, /01-fake\.png/);
+    assert.match(hint, /JPEG/);
+    assert.doesNotMatch(hint, /02-real\.jpg/);
+    assert.doesNotMatch(hint, /outside\.png/);
+
+    // Matching-only image -> null (zero noise)
+    assert.equal(
+      buildInboundImageFormatHint(ws, makeFilesTag(['.dsh-im/inbound/20261211-164119-test/02-real.jpg'])),
+      null,
+    );
+
+    // 2. End-to-end prompt integration + switches + desktop isolation
+    const prompts = [];
+    const plugin = createCompanionPlugin({
+      keepAwakeFactory: () => ({
+        apply: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+        stop: () => {},
+        getStatus: () => ({ supported: true, sleepDisplaySupported: true, active: false }),
+      }),
+    });
+    plugin.apply(
+      {
+        dshIm: {
+          describeConversationSync(sid) {
+            return sid === 'qq-img-1' ? { botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' } : null;
+          },
+        },
+        tools: { register() {} },
+        systemPrompt: { context(p) { prompts.push(p); } },
+      },
+      { configFile: false, fileGuard: { enabled: false }, toolErrorGuard: { enabled: true } },
+    );
+
+    const imPrompt = prompts[0].text({
+      agent: {
+        workspace: ws,
+        session: {
+          id: 'qq-img-1',
+          events: [{ type: 'user/message', data: { source: { kind: 'user', rpcId: 'qq-1' }, content: mismatchMsg } }],
+        },
+      },
+    });
+    assert.match(imPrompt, /入站图片格式防错提示/);
+    assert.match(imPrompt, /文件编辑防错提示/);
+
+    // Desktop coding session stays 100% silent
+    const desktopPrompt = prompts[0].text({
+      agent: {
+        workspace: ws,
+        session: {
+          id: 'desktop-img-1',
+          events: [{ type: 'user/message', data: { source: { kind: 'user' }, content: mismatchMsg } }],
+        },
+      },
+    });
+    assert.equal(desktopPrompt, '');
+
+    // Independent switches turn off each guard cleanly
+    const promptsOff = [];
+    plugin.apply(
+      {
+        dshIm: { describeConversationSync: () => ({ botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' }) },
+        tools: { register() {} },
+        systemPrompt: { context(p) { promptsOff.push(p); } },
+      },
+      {
+        configFile: false,
+        fileGuard: { enabled: false },
+        toolErrorGuard: { enabled: true, inboundImageFormatGuard: false, readBeforeEditHint: false },
+      },
+    );
+    const imSubOff = promptsOff[0].text({
+      agent: {
+        workspace: ws,
+        session: {
+          id: 'qq-img-1',
+          events: [{ type: 'user/message', data: { source: { kind: 'user', rpcId: 'qq-1' }, content: mismatchMsg } }],
+        },
+      },
+    });
+    assert.doesNotMatch(imSubOff, /入站图片格式防错提示/);
+    assert.doesNotMatch(imSubOff, /文件编辑防错提示/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('im_schedule_proactive deferUntilAwake defers to waking time even with quietHours off and replaces only plugin proactive tasks', async () => {
+  // 1. Unit checks for computeWakeUpProactiveTimestamp
+  const guardOff = { quietHoursEnabled: false, quietEnd: '11:30', cooldownMinutes: 120, avoidRoundMinutes: true };
+  // 00:38 Beijing (2026-12-09T16:38Z) -> jumps to 11:40~12:05 Beijing same morning, non-round minute
+  const nightTs = computeWakeUpProactiveTimestamp(Date.parse('2026-12-09T16:38:00Z'), guardOff, () => 0.4);
+  const nightParts = beijingDateParts(nightTs);
+  assert.ok(nightParts.hours === 11 && nightParts.minutes >= 40 || nightParts.hours === 12 && nightParts.minutes <= 10);
+  assert.notEqual(nightParts.minutes % 5, 0);
+
+  // 14:00 Beijing (daytime nap) -> ~3h+ later (17:10~17:35), NOT jumping 21.5h to tomorrow
+  const napTs = computeWakeUpProactiveTimestamp(Date.parse('2026-12-10T06:00:00Z'), guardOff, () => 0.4);
+  const napHours = (napTs - Date.parse('2026-12-10T06:00:00Z')) / 3_600_000;
+  assert.ok(napHours >= 3 && napHours <= 4);
+
+  // 2. Tool execution: replaces existing plugin proactive task while keeping user's ordinary alarm untouched
+  const { ctx, tools } = makeMockCtx({
+    described: { channel: 'qq', botId: 'qq', conversationKey: 'c2c:chat' },
+  });
+  const active = [
+    {
+      id: 'sched-plugin-old',
+      title: 'IM 主动聊天',
+      prompt: `${PROACTIVE_MARKER}\n旧的凌晨提醒`,
+      target: { kind: 'session', sessionId: 'sess-1' },
+    },
+    {
+      id: 'sched-user-alarm',
+      title: '早九交作业',
+      prompt: '提醒主人九点交作业',
+      target: { kind: 'session', sessionId: 'sess-1' },
+    },
+  ];
+  const deletedIds = [];
+  const created = [];
+  ctx.schedule = {
+    async list() {
+      return { items: [...active], total: active.length };
+    },
+    async edit(req) {
+      if (req.action === 'delete') {
+        deletedIds.push(req.id);
+        const idx = active.findIndex((x) => x.id === req.id);
+        if (idx >= 0) active.splice(idx, 1);
+        return { id: req.id, deleted: true };
+      }
+      return { id: req.id };
+    },
+    async create(input) {
+      created.push(input);
+      active.push({ id: `new-${created.length}`, ...input });
+    },
+  };
+
+  createCompanionPlugin({
+    scheduleFilePath: null,
+    nowFn: () => Date.parse('2026-12-09T16:38:00Z'), // 2026-12-10 00:38 Beijing
+    random: () => 0.4,
+  }).apply(ctx, {
+    configFile: false,
+    fileGuard: { enabled: false },
+    proactiveGuard: { enabled: true, quietHoursEnabled: false, quietEnd: '11:30', cooldownMinutes: 120 },
+  });
+
+  const tool = tools.get('im_schedule_proactive');
+  const agent = { session: { id: 'sess-1' } };
+  const res = await tool.execute({ deferUntilAwake: true, topic: '中午问他睡醒没' }, { agent });
+  assert.equal(res.scheduled, true);
+  assert.deepEqual(deletedIds, ['sched-plugin-old']);
+  assert.equal(active.some((x) => x.id === 'sched-user-alarm'), true);
+  assert.equal(created.length, 1);
+  assert.match(created[0].prompt, /^\[DSH IM COMPANION PROACTIVE V1\]\n/);
+  assert.match(created[0].prompt, /中午问他睡醒没/);
+  const schedParts = beijingDateParts(Date.parse(created[0].timing.at));
+  assert.ok(schedParts.hours === 11 && schedParts.minutes >= 40 || schedParts.hours === 12 && schedParts.minutes <= 10);
 });

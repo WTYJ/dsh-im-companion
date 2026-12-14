@@ -52,6 +52,11 @@ export function detectImageFormatFromBytes(buf) {
   return null;
 }
 
+function isStrictlyInside(parent, child) {
+  const rel = relative(parent, child);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
 function readHeaderBytesSafe(workspaceDir, relPath) {
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) return null;
   if (typeof relPath !== 'string' || !relPath.trim()) return null;
@@ -70,18 +75,15 @@ function readHeaderBytesSafe(workspaceDir, relPath) {
     const inboundRoot = resolve(root, '.dsh-im', 'inbound');
     if (!lstatSync(inboundRoot).isDirectory()) return null;
     const realInboundRoot = realpathSync(inboundRoot);
-    const inboundRel = relative(root, realInboundRoot);
-    if (!inboundRel || inboundRel === '..' || inboundRel.startsWith(`..${sep}`) || isAbsolute(inboundRel)) return null;
+    if (!isStrictlyInside(root, realInboundRoot)) return null;
 
     const candidate = resolve(root, normalized);
-    const relToInbound = relative(realInboundRoot, candidate);
-    if (!relToInbound || relToInbound === '..' || relToInbound.startsWith(`..${sep}`) || isAbsolute(relToInbound)) return null;
+    if (!isStrictlyInside(realInboundRoot, candidate)) return null;
 
     const named = lstatSync(candidate);
     if (!named.isFile()) return null;
     const realCandidate = realpathSync(candidate);
-    const realRel = relative(realInboundRoot, realCandidate);
-    if (!realRel || realRel === '..' || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return null;
+    if (!isStrictlyInside(realInboundRoot, realCandidate)) return null;
 
     const fd = openSync(realCandidate, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {

@@ -2507,3 +2507,187 @@ test('bareImageHint integrates into IM systemPrompt, respects switch, and stays 
   assert.doesNotMatch(runCase({ enabled: false, isIm: true }), /纯图消息占位词说明/);
   assert.equal(runCase({ enabled: true, isIm: false }), '');
 });
+
+test('detectBubbleCountMonotony catches 6+ consecutive single-bubble turns and reminds model IM is active', () => {
+  const singleTurn = (n) => [
+    { type: 'turn/start', data: { turn: n } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: `reply-${n}` }] } } },
+    { type: 'turn/end', data: { turn: n, reason: { kind: 'completed' } } },
+  ];
+
+  // 5 consecutive single-bubble turns remain allowed (no false alarm on brief exchanges)
+  const fiveSingles = { session: { events: [1, 2, 3, 4, 5].flatMap(singleTurn) } };
+  assert.equal(detectBubbleCountMonotony(fiveSingles).monotonous, false);
+
+  // 6 consecutive single-bubble turns trigger recovery reminder
+  const sixSingles = { session: { events: [1, 2, 3, 4, 5, 6].flatMap(singleTurn) } };
+  assert.deepEqual(detectBubbleCountMonotony(sixSingles), {
+    monotonous: true,
+    repeatedCount: 1,
+    streak: 6,
+  });
+
+  // Verify systemPrompt injects IM recovery wording for 6-single streak
+  const prompts = [];
+  createCompanionPlugin().apply(
+    {
+      dshIm: { describeConversationSync: () => ({ botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' }) },
+      tools: { register() {} },
+      systemPrompt: { context(p) { prompts.push(p); } },
+    },
+    { configFile: false, fileGuard: { enabled: false } },
+  );
+  const promptText = prompts[0].text({ agent: { session: { id: 'sess-single', events: sixSingles.session.events } } });
+  assert.match(promptText, /分气泡节奏提醒/);
+  assert.match(promptText, /当前仍处于 IM 聊天中/);
+});
+
+test('recentReplyGuard blocks stale proactive poke shortly after user chat, auto-defers cleanly, and keeps chat scope unified across restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-im-recent-defer-'));
+  try {
+    const stateFile = join(dir, 'proactive-state.json');
+    const schedFile = join(dir, 'schedule.json');
+    let now = Date.parse('2026-12-12T10:40:00Z'); // 18:40 Beijing
+
+    // 1. Canonical scope deduplication when transient restart loses binding
+    const tracker = createProactiveStateTracker({ stateFile, nowFn: () => now });
+    const chatScope = proactiveScope('sess-r1', { botId: 'bot1', conversationKey: 'c2c:U1' });
+    tracker.onUserTurn(chatScope, 'sess-r1');
+
+    // Simulate 11 minutes later (18:51 Beijing) with transient fallback session scope
+    now += 11 * 60_000;
+    const sessionFallbackScope = proactiveScope('sess-r1', null);
+    const blocked = tracker.checkOrCommitProactive('sess-r1\u00006', {
+      enabled: true,
+      maxUnreplied: 3,
+      cooldownMinutes: 120,
+      quietHoursEnabled: false,
+      recentReplyGuardEnabled: true,
+      recentReplyCooldownMinutes: 45,
+    }, { reserve: true, scope: sessionFallbackScope });
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.code, 'recent_user_reply');
+    assert.match(blocked.reason, /user chatted recently/);
+
+    // 46 minutes after user reply -> allowed
+    now += 35 * 60_000;
+    const allowed = tracker.checkOrCommitProactive('sess-r1\u00007', {
+      enabled: true,
+      maxUnreplied: 3,
+      cooldownMinutes: 120,
+      quietHoursEnabled: false,
+      recentReplyGuardEnabled: true,
+      recentReplyCooldownMinutes: 45,
+    }, { commit: true, scope: sessionFallbackScope });
+    assert.equal(allowed.allowed, true);
+    // Persisted under original chatScope (no orphan session scope created)
+    const persisted = JSON.parse(readFileSync(stateFile, 'utf8'));
+    assert.deepEqual(Object.keys(persisted.chats), [chatScope]);
+
+    // 2. Full plugin middleware rejects stale schedule fired 11 min after user chat & creates fresh deferred schedule
+    let pluginNow = Date.parse('2026-12-12T10:40:00Z'); // 18:40 Beijing
+    writeFileSync(
+      schedFile,
+      JSON.stringify({
+        tables: {
+          tasks: {
+            'sched-firing': {
+              status: 'active',
+              target: { sessionId: 'sess-e2e' },
+              record: { id: 'sched-firing', title: 'IM 主动聊天', prompt: `${PROACTIVE_MARKER}\n旧话题` },
+            },
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const listeners = new Map();
+    const createdSchedules = [];
+    const ctx = {
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+        return () => {};
+      },
+      schedule: {
+        async create(input) {
+          createdSchedules.push(input);
+        },
+      },
+      dshIm: {
+        describeConversationSync: () => ({ botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' }),
+        describeConversation: async () => ({ botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' }),
+      },
+      tools: { register() {} },
+      systemPrompt: { context() {} },
+    };
+
+    createCompanionPlugin({
+      nowFn: () => pluginNow,
+      random: () => 0.3,
+      scheduleFilePath: schedFile,
+    }).apply(ctx, {
+      configFile: false,
+      fileGuard: { enabled: false },
+      proactiveGuard: {
+        enabled: true,
+        cooldownMinutes: 120,
+        jitterMinutes: 15,
+        quietHoursEnabled: false,
+        recentReplyGuardEnabled: true,
+        recentReplyCooldownMinutes: 45,
+      },
+    });
+
+    // User sends a message at 18:40 -> records lastUserReplyAt
+    for (const h of listeners.get('session/event') ?? []) {
+      h(
+        { id: 'sess-e2e' },
+        { type: 'user/message', data: { source: { kind: 'user', rpcId: 'qq-u1' }, content: [{ type: 'text', text: '吃晚饭啦' }] } },
+      );
+    }
+
+    // 11 minutes later (18:51), old scheduled proactive fires -> rejected & auto-deferred
+    pluginNow += 11 * 60_000;
+    const firingMsg = {
+      source: { kind: 'schedule' },
+      content: [{
+        type: 'text',
+        text: [
+          '[SCHEDULE REMINDER]',
+          'This is a scheduled message from the user',
+          'schedule_id_json: "sched-firing"',
+          'occurrence_at: 2026-12-12T10:51:00.000Z',
+          `reminder_prompt_json: ${JSON.stringify(`${PROACTIVE_MARKER}\n旧话题`)}`,
+        ].join('\n'),
+      }],
+    };
+    const runPreStep = async (turnNum) => {
+      let dec = { kind: 'enter', messages: [firingMsg] };
+      for (const mw of listeners.get('agent/pre-step') ?? []) {
+        const prev = dec;
+        dec = await mw(
+          { agent: { session: { id: 'sess-e2e', events: [] } }, step: 1, turn: turnNum },
+          async () => prev,
+        );
+      }
+      return dec;
+    };
+
+    const decision = await runPreStep(6);
+    assert.equal(decision.kind, 'reject');
+    assert.equal(createdSchedules.length, 1);
+    assert.equal(createdSchedules[0].timing.kind, 'at');
+    assert.match(createdSchedules[0].prompt, /^\[DSH IM COMPANION PROACTIVE V1\]\n/);
+    const deferredTs = Date.parse(createdSchedules[0].timing.at);
+    assert.ok(deferredTs >= pluginNow + 120 * 60_000 - 3 * 60_000);
+
+    // 50 minutes after user reply (19:30) -> admitted normally
+    pluginNow += 39 * 60_000;
+    const laterDecision = await runPreStep(7);
+    assert.equal(laterDecision.kind, 'enter');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

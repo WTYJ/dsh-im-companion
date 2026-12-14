@@ -58,6 +58,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     quietEnd: '11:30',
     avoidRoundMinutes: true,
     autoRemindWhenEmpty: true,
+    recentReplyGuardEnabled: true,
+    recentReplyCooldownMinutes: 45,
   }),
   fallbackTarget: Object.freeze({
     enabled: true,
@@ -119,9 +121,42 @@ function timeStrOr(value, fallback) {
   return /^([01]\d|2[0-3]):([0-5]\d)$/.test(trimmed) ? trimmed : fallback;
 }
 
+export const CONFIG_SECTION_KEYS = Object.freeze([
+  'multiBubble',
+  'typingDelay',
+  'sticker',
+  'qqFaceHint',
+  'bareImageHint',
+  'proactiveGuard',
+  'fallbackTarget',
+  'fileGuard',
+  'keepAwake',
+  'importantDates',
+  'diaryGuard',
+  'sessionSwitchGuard',
+  'toolErrorGuard',
+]);
+
 function mergeSection(base, override) {
   if (!isRecord(override)) return { ...base };
   return { ...base, ...override };
+}
+
+export function mergeConfigSections(base, patch = {}) {
+  const src = isRecord(patch) ? patch : {};
+  const merged = { ...base, ...src };
+  for (const key of CONFIG_SECTION_KEYS) {
+    merged[key] = mergeSection(base?.[key], src[key]);
+  }
+  return merged;
+}
+
+export function pickPersistedConfig(cfg) {
+  const persisted = { enabled: Boolean(cfg?.enabled) };
+  for (const key of CONFIG_SECTION_KEYS) {
+    persisted[key] = cfg?.[key];
+  }
+  return persisted;
 }
 
 export function normalizeConfig(raw = {}) {
@@ -206,6 +241,10 @@ export function normalizeConfig(raw = {}) {
       quietEnd: timeStrOr(pg.quietEnd, DEFAULT_CONFIG.proactiveGuard.quietEnd),
       avoidRoundMinutes: boolOr(pg.avoidRoundMinutes, DEFAULT_CONFIG.proactiveGuard.avoidRoundMinutes),
       autoRemindWhenEmpty: boolOr(pg.autoRemindWhenEmpty, DEFAULT_CONFIG.proactiveGuard.autoRemindWhenEmpty),
+      recentReplyGuardEnabled: boolOr(pg.recentReplyGuardEnabled, DEFAULT_CONFIG.proactiveGuard.recentReplyGuardEnabled),
+      recentReplyCooldownMinutes: Math.floor(
+        numOr(pg.recentReplyCooldownMinutes, DEFAULT_CONFIG.proactiveGuard.recentReplyCooldownMinutes, { min: 5, max: 240 }),
+      ),
     },
     fallbackTarget: {
       enabled: boolOr(ft.enabled, DEFAULT_CONFIG.fallbackTarget.enabled),
@@ -261,21 +300,7 @@ export function resolveLiveConfig(baseConfig) {
     const raw = JSON.parse(readFileSync(baseConfig.configFile, 'utf8'));
     if (!isRecord(raw)) return baseConfig;
     return normalizeConfig({
-      ...baseConfig,
-      ...raw,
-      multiBubble: mergeSection(baseConfig.multiBubble, raw.multiBubble),
-      typingDelay: mergeSection(baseConfig.typingDelay, raw.typingDelay),
-      sticker: mergeSection(baseConfig.sticker, raw.sticker),
-      qqFaceHint: mergeSection(baseConfig.qqFaceHint, raw.qqFaceHint),
-      bareImageHint: mergeSection(baseConfig.bareImageHint, raw.bareImageHint),
-      proactiveGuard: mergeSection(baseConfig.proactiveGuard, raw.proactiveGuard),
-      fallbackTarget: mergeSection(baseConfig.fallbackTarget, raw.fallbackTarget),
-      fileGuard: mergeSection(baseConfig.fileGuard, raw.fileGuard),
-      keepAwake: mergeSection(baseConfig.keepAwake, raw.keepAwake),
-      importantDates: mergeSection(baseConfig.importantDates, raw.importantDates),
-      diaryGuard: mergeSection(baseConfig.diaryGuard, raw.diaryGuard),
-      sessionSwitchGuard: mergeSection(baseConfig.sessionSwitchGuard, raw.sessionSwitchGuard),
-      toolErrorGuard: mergeSection(baseConfig.toolErrorGuard, raw.toolErrorGuard),
+      ...mergeConfigSections(baseConfig, raw),
       configFile: baseConfig.configFile,
     });
   } catch {

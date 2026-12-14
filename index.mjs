@@ -11,7 +11,9 @@ import {
   computeTailPauseMs,
   computeTypingDelayMs,
   computeWakeUpProactiveTimestamp,
+  mergeConfigSections,
   normalizeConfig,
+  pickPersistedConfig,
   resolveLiveConfig,
 } from './config.mjs';
 import { draftTargetFromConversation } from './route.mjs';
@@ -21,8 +23,8 @@ import { buildDiaryGuardHint, createDiaryActivityTracker } from './diary.mjs';
 import { buildBareImagePlaceholderHint, buildInboundImageFormatHint } from './inbound-image.mjs';
 import { buildQqFaceHint } from './qq-face.mjs';
 import {
-  createProactiveStateTracker, isManagedProactiveMessage, PROACTIVE_MARKER,
-  proactiveScope, withoutManagedProactiveMessages,
+  createProactiveStateTracker, extractManagedScheduleIds, isManagedProactiveMessage,
+  isManagedProactivePrompt, PROACTIVE_MARKER, proactiveScope, withoutManagedProactiveMessages,
 } from './proactive.mjs';
 
 export const name = 'dsh-im-companion';
@@ -133,18 +135,18 @@ function sessionIdOf(session) {
   return typeof id === 'string' && id ? id : null;
 }
 
-function workspaceOf(agent) {
-  const candidates = [
-    agent?.workspace,
-    agent?.cwd,
-    agent?.session?.workspace,
-    agent?.session?.cwd,
-    agent?.session?.header?.cwd,
-  ];
-  for (const item of candidates) {
+function sessionWorkspaceOf(session) {
+  for (const item of [session?.workspace, session?.cwd, session?.header?.cwd]) {
     if (typeof item === 'string' && item.trim()) return item.trim();
   }
   return null;
+}
+
+function workspaceOf(agent) {
+  for (const item of [agent?.workspace, agent?.cwd]) {
+    if (typeof item === 'string' && item.trim()) return item.trim();
+  }
+  return sessionWorkspaceOf(agent?.session);
 }
 
 function snapshotEventsOf(agent) {
@@ -169,10 +171,6 @@ function isScheduledTurn(messages) {
   const scheduled = messages.filter((msg) => msg?.source?.kind === 'schedule');
   return scheduled.length > 0 && scheduled.every(isManagedProactiveMessage)
     && !messages.some((msg) => isUserMessageSource(msg?.source));
-}
-
-export function classifyCurrentTurn(agent, claimed) {
-  return isScheduledTurn(currentTurnMessages(agent, claimed)) ? 'proactive' : 'user';
 }
 
 /**
@@ -209,7 +207,7 @@ export function detectMultiBubbleDrift(agent) {
  * bubbles across the last `streakLength` completed turns (e.g. a monotonous
  * 3-bubble template every single turn), so we can nudge it to vary rhythm.
  */
-export function detectBubbleCountMonotony(agent, { streakLength = 3 } = {}) {
+export function detectBubbleCountMonotony(agent, { streakLength = 3, singleStreakLength = 6 } = {}) {
   const events = snapshotEventsOf(agent);
   if (events.length === 0) return { monotonous: false, repeatedCount: null, streak: 0 };
 
@@ -275,17 +273,21 @@ export function detectBubbleCountMonotony(agent, { streakLength = 3 } = {}) {
   if (first >= 2 && recent.every((n) => n === first)) {
     return { monotonous: true, repeatedCount: first, streak: streakLength };
   }
+  if (
+    singleStreakLength >= 2
+    && completedCounts.length >= singleStreakLength
+    && completedCounts.slice(-singleStreakLength).every((n) => n === 1)
+  ) {
+    let streak = 0;
+    for (let i = completedCounts.length - 1; i >= 0 && completedCounts[i] === 1; i -= 1) streak += 1;
+    return { monotonous: true, repeatedCount: 1, streak };
+  }
   return { monotonous: false, repeatedCount: null, streak: 0 };
 }
 
-function stateFilePathFrom(baseConfig) {
+function siblingStateFile(baseConfig, fileName) {
   if (!baseConfig?.configFile) return null;
-  return join(dirname(baseConfig.configFile), 'proactive-state.json');
-}
-
-function diaryActivityFilePathFrom(baseConfig) {
-  if (!baseConfig?.configFile) return null;
-  return join(dirname(baseConfig.configFile), 'diary-activity.json');
+  return join(dirname(baseConfig.configFile), fileName);
 }
 
 export { createProactiveStateTracker };
@@ -542,42 +544,12 @@ function readJsonBody(request) {
 export function saveLiveConfig(baseConfig, patch = {}, syncFileGuard = applyFileGuard) {
   const current = resolveLiveConfig(baseConfig);
   const next = normalizeConfig({
-    ...current,
-    ...patch,
-    multiBubble: { ...current.multiBubble, ...(patch?.multiBubble ?? {}) },
-    typingDelay: { ...current.typingDelay, ...(patch?.typingDelay ?? {}) },
-    sticker: { ...current.sticker, ...(patch?.sticker ?? {}) },
-    qqFaceHint: { ...current.qqFaceHint, ...(patch?.qqFaceHint ?? {}) },
-    bareImageHint: { ...current.bareImageHint, ...(patch?.bareImageHint ?? {}) },
-    proactiveGuard: { ...current.proactiveGuard, ...(patch?.proactiveGuard ?? {}) },
-    fallbackTarget: { ...current.fallbackTarget, ...(patch?.fallbackTarget ?? {}) },
-    fileGuard: { ...current.fileGuard, ...(patch?.fileGuard ?? {}) },
-    keepAwake: { ...current.keepAwake, ...(patch?.keepAwake ?? {}) },
-    importantDates: { ...current.importantDates, ...(patch?.importantDates ?? {}) },
-    diaryGuard: { ...current.diaryGuard, ...(patch?.diaryGuard ?? {}) },
-    sessionSwitchGuard: { ...current.sessionSwitchGuard, ...(patch?.sessionSwitchGuard ?? {}) },
-    toolErrorGuard: { ...current.toolErrorGuard, ...(patch?.toolErrorGuard ?? {}) },
+    ...mergeConfigSections(current, patch),
     configFile: baseConfig.configFile ?? false,
   });
   if (baseConfig.configFile) {
     mkdirSync(dirname(baseConfig.configFile), { recursive: true });
-    const persisted = {
-      enabled: next.enabled,
-      multiBubble: next.multiBubble,
-      typingDelay: next.typingDelay,
-      sticker: next.sticker,
-      qqFaceHint: next.qqFaceHint,
-      bareImageHint: next.bareImageHint,
-      proactiveGuard: next.proactiveGuard,
-      fallbackTarget: next.fallbackTarget,
-      fileGuard: next.fileGuard,
-      keepAwake: next.keepAwake,
-      importantDates: next.importantDates,
-      diaryGuard: next.diaryGuard,
-      sessionSwitchGuard: next.sessionSwitchGuard,
-      toolErrorGuard: next.toolErrorGuard,
-    };
-    writeFileSync(baseConfig.configFile, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
+    writeFileSync(baseConfig.configFile, `${JSON.stringify(pickPersistedConfig(next), null, 2)}\n`, 'utf8');
   }
   syncFileGuard?.(next.enabled ? next.fileGuard : null);
   return next;
@@ -619,17 +591,17 @@ function mountSettingsHttp(
           sendJson(response, 403, { ok: false, error: 'forbidden' });
           return;
         }
+        const buildSettingsPayload = (settings, overrides = {}) => ({
+          ok: true,
+          settings,
+          proactiveState: proactiveTracker.getSummary(),
+          keepAwakeStatus: keepAwakeManager.getStatus(),
+          sessionSwitchState: supersededTracker.getState(),
+          lastBubbleTrace: getLastBubbleTrace(),
+          ...overrides,
+        });
         if (request.method === 'GET') {
-          const cfg = resolveLiveConfig(getBaseConfig());
-          sendJson(response, 200, {
-            ok: true,
-            meta: PKG_META,
-            settings: cfg,
-            proactiveState: proactiveTracker.getSummary(),
-            keepAwakeStatus: keepAwakeManager.getStatus(),
-            sessionSwitchState: supersededTracker.getState(),
-            lastBubbleTrace: getLastBubbleTrace(),
-          });
+          sendJson(response, 200, buildSettingsPayload(resolveLiveConfig(getBaseConfig()), { meta: PKG_META }));
           return;
         }
         if (request.method === 'POST') {
@@ -640,14 +612,7 @@ function mountSettingsHttp(
           const body = await readJsonBody(request);
           if (body?.action === 'resetProactiveState') {
             const resetState = proactiveTracker.reset();
-            sendJson(response, 200, {
-              ok: true,
-              settings: resolveLiveConfig(getBaseConfig()),
-              proactiveState: resetState,
-              keepAwakeStatus: keepAwakeManager.getStatus(),
-              sessionSwitchState: supersededTracker.getState(),
-              lastBubbleTrace: getLastBubbleTrace(),
-            });
+            sendJson(response, 200, buildSettingsPayload(resolveLiveConfig(getBaseConfig()), { proactiveState: resetState }));
             return;
           }
           if (body?.action === 'sleepDisplayNow') {
@@ -663,14 +628,7 @@ function mountSettingsHttp(
           const updated = saveLiveConfig(getBaseConfig(), body, null);
           setRuntimeConfig(updated);
           const kaStatus = keepAwakeManager.apply(updated.enabled ? updated.keepAwake : { enabled: false });
-          sendJson(response, 200, {
-            ok: true,
-            settings: updated,
-            proactiveState: proactiveTracker.getSummary(),
-            keepAwakeStatus: kaStatus,
-            sessionSwitchState: supersededTracker.getState(),
-            lastBubbleTrace: getLastBubbleTrace(),
-          });
+          sendJson(response, 200, buildSettingsPayload(updated, { keepAwakeStatus: kaStatus }));
           return;
         }
         sendJson(response, 405, { ok: false, error: 'method-not-allowed' });
@@ -812,7 +770,15 @@ async function lookupSessionBinding(dshIm, sessionId, cache, { reuseCached = fal
   }
 }
 
-export function installProactiveGuardMiddleware(eventCtx, dshIm, getConfig, proactiveTracker, bindingCache, rememberScope) {
+export function installProactiveGuardMiddleware(
+  eventCtx,
+  dshIm,
+  getConfig,
+  proactiveTracker,
+  bindingCache,
+  rememberScope,
+  { onDeferRecentReply = null } = {},
+) {
   return eventCtx.on('agent/pre-step', async (payload, next) => {
     const decision = await next();
     if (decision?.kind !== 'enter' || (payload.step ?? 1) !== 1) return decision;
@@ -840,7 +806,23 @@ export function installProactiveGuardMiddleware(eventCtx, dshIm, getConfig, proa
     if (!latest.enabled || !latest.proactiveGuard.enabled) return decision;
     const turnKey = `${sessionId}\u0000${payload.turn ?? currentTurnOf(payload.agent)}`;
     const check = proactiveTracker.checkOrCommitProactive(turnKey, latest.proactiveGuard, { reserve: true, scope });
-    return check.allowed ? decision : { kind: 'reject' };
+    if (!check.allowed) {
+      if (check.code === 'recent_user_reply' && typeof onDeferRecentReply === 'function') {
+        try {
+          await onDeferRecentReply({
+            sessionId,
+            scope,
+            state: check.state,
+            guardConfig: latest.proactiveGuard,
+            firingIds: extractManagedScheduleIds(messages),
+          });
+        } catch {
+          // Best-effort auto-defer; never break pre-step rejection.
+        }
+      }
+      return { kind: 'reject' };
+    }
+    return decision;
   }, { global: true });
 }
 
@@ -894,11 +876,6 @@ export function installPreReplyPauseMiddleware(
     }
     return decision;
   }, { global: true });
-}
-
-function supersededStateFilePathFrom(baseConfig) {
-  if (!baseConfig?.configFile) return null;
-  return join(dirname(baseConfig.configFile), 'superseded-sessions.json');
 }
 
 function defaultScheduleStoragePath() {
@@ -1188,16 +1165,16 @@ export function createCompanionPlugin({
       let activeSchedule = null;
       let lastBubbleTrace = null;
       const proactiveTracker = createProactiveStateTracker({
-        stateFile: stateFilePathFrom(baseConfig),
+        stateFile: siblingStateFile(baseConfig, 'proactive-state.json'),
         nowFn,
       });
       const supersededTracker = createSupersededSessionTracker({
-        stateFile: supersededStateFilePathFrom(baseConfig),
+        stateFile: siblingStateFile(baseConfig, 'superseded-sessions.json'),
         scheduleFilePath,
         nowFn,
       });
       const diaryActivityTracker = createDiaryActivityTracker({
-        stateFile: diaryActivityFilePathFrom(baseConfig),
+        stateFile: siblingStateFile(baseConfig, 'diary-activity.json'),
         nowFn,
       });
       const keepAwakeManager = keepAwakeFactory({ logger });
@@ -1217,7 +1194,7 @@ export function createCompanionPlugin({
         if (sessionBindingCache.has(sessionId)) return true;
         if (describeBindingSync(activeDshIm, sessionId)?.botId) return true;
         if (isImMessageSource(event?.data?.source)) return true;
-        const sessWs = session?.workspace ?? session?.cwd ?? session?.header?.cwd ?? null;
+        const sessWs = sessionWorkspaceOf(session);
         if (sessWs && isConfiguredProtectedWorkspace(sessWs, getConfig().fileGuard)) return true;
         return false;
       };
@@ -1227,7 +1204,7 @@ export function createCompanionPlugin({
         onUserImActivity(sessionId, session) {
           const cfg = getConfig();
           if (!cfg.enabled || !cfg.diaryGuard?.enabled) return;
-          const sessWs = session?.workspace ?? session?.cwd ?? session?.header?.cwd ?? boundWorkspaces.get(sessionId) ?? null;
+          const sessWs = sessionWorkspaceOf(session) ?? boundWorkspaces.get(sessionId) ?? null;
           if (sessWs) diaryActivityTracker.recordActivity(sessWs, cfg.diaryGuard.cutoffHour);
         },
         onTurnEnd(turnKey, completed) {
@@ -1412,7 +1389,12 @@ export function createCompanionPlugin({
             const proactive = scope.turnKind === 'proactive';
             const routeInfo = await resolveDeliveryRoute(dshIm, sessionId, cfg, { isSuperseded, knownBinding: scope.described });
             if (!routeInfo) {
-              return { sentCount: 0, sentMessages: [], skipped: true, reason: 'current session is not bound to an IM chat and no fallback target found' };
+              return {
+                sentCount: 0,
+                sentMessages: [],
+                skipped: true,
+                reason: 'IM route temporarily unavailable (channel may still be reconnecting after restart); session remains in IM mode so im_send_bubbles can be used normally on later turns',
+              };
             }
             const guardScope = proactiveScope(sessionId, scope.described, routeInfo);
             if (routeInfo.usedFallback) fallbackScopes.set(sessionId, guardScope);
@@ -1735,10 +1717,13 @@ export function createCompanionPlugin({
             .trim();
           return [...cleaned].slice(0, 100).join('');
         };
-        const isManagedProactiveTask = (item) => {
-          const prompt = item?.prompt ?? item?.record?.prompt;
-          return typeof prompt === 'string' && prompt.startsWith(`${PROACTIVE_MARKER}\n`);
-        };
+        const isManagedProactiveTask = (item) => isManagedProactivePrompt(item?.prompt ?? item?.record?.prompt);
+        const createManagedProactiveSchedule = (sessionId, scheduledAt, promptBody, signal) => activeSchedule.create({
+          title: 'IM 主动聊天',
+          prompt: `${PROACTIVE_MARKER}\n${promptBody}`,
+          timing: { kind: 'at', at: scheduledAt },
+          target: { kind: 'session', sessionId },
+        }, sessionId, signal);
         const autoScheduleEnabled = (cfg) => cfg.enabled && cfg.proactiveGuard.enabled
           && cfg.proactiveGuard.autoRemindWhenEmpty && typeof activeSchedule?.create === 'function';
         tools.register({
@@ -1814,12 +1799,7 @@ export function createCompanionPlugin({
               const proactiveBody = topic
                 ? `在当前 IM 聊天里自然地发一条主动消息（上次留下的话题备忘：${topic}）。不要在聊天里提定时器。`
                 : '在当前 IM 聊天里自然地发一条主动问候。不要在聊天里提定时器。';
-              await activeSchedule.create({
-                title: 'IM 主动聊天',
-                prompt: `${PROACTIVE_MARKER}\n${proactiveBody}`,
-                timing: { kind: 'at', at: scheduledAt },
-                target: { kind: 'session', sessionId },
-              }, sessionId, exec?.signal);
+              await createManagedProactiveSchedule(sessionId, scheduledAt, proactiveBody, exec?.signal);
               return { scheduled: true, scheduledAt };
             } catch {
               return declined('DSH could not schedule the proactive chat.');
@@ -1857,6 +1837,24 @@ export function createCompanionPlugin({
           const disposeProactive = installProactiveGuardMiddleware(
             preReplyCtx, dshIm, getConfig, proactiveTracker, sessionBindingCache,
             (sessionId, scope) => fallbackScopes.set(sessionId, scope),
+            {
+              onDeferRecentReply: async ({ sessionId, state, guardConfig, firingIds }) => {
+                if (!activeSchedule || typeof activeSchedule.create !== 'function') return;
+                const existing = await findActiveSchedules(sessionId);
+                const hasOtherManaged = Array.isArray(existing) && existing.some(
+                  (t) => !firingIds?.has?.(t.id) && isManagedProactiveTask(t),
+                );
+                if (hasOtherManaged) return;
+                const baseTs = Math.max(nowFn(), state?.lastUserReplyAt ?? nowFn());
+                const scheduledAt = new Date(computeNextProactiveTimestamp(baseTs, guardConfig, random)).toISOString();
+                await createManagedProactiveSchedule(
+                  sessionId,
+                  scheduledAt,
+                  '在当前 IM 聊天里自然地发一条主动消息，结合最近聊过的话题随口搭话即可。不要在聊天里提定时器。',
+                );
+                logger?.info?.(`[${name}] deferred proactive turn for ${sessionId} (recent user reply) -> ${scheduledAt}`);
+              },
+            },
           );
           if (disposePreReply && typeof preReplyCtx?.effect === 'function') {
             preReplyCtx.effect(() => disposePreReply, `${name}: pre-reply pause`);
@@ -1977,9 +1975,15 @@ export function createCompanionPlugin({
               if (cfg.multiBubble.antiMonotonyEnabled !== false) {
                 const monotony = detectBubbleCountMonotony(assembly?.agent);
                 if (monotony.monotonous) {
-                  lines.push(
-                    `【节奏防固化提醒】你最近连续 ${monotony.streak} 轮都固定发了 ${monotony.repeatedCount} 条气泡，听起来像固定模板！本轮请刻意换个条数——能一句话说完就直接只发 1 条（不调 im_send_bubbles），或只发 2 条（im_send_bubbles 发 1 句 + 收尾 1 句），像真人一样长短错落。`,
-                  );
+                  if (monotony.repeatedCount === 1) {
+                    lines.push(
+                      `【分气泡节奏提醒】你最近连续 ${monotony.streak} 轮都只发了 1 条单气泡（当前仍处于 IM 聊天中，im_send_bubbles 可正常使用）。如果本轮想多说两句或顺口补一句，记得用 im_send_bubbles 拆成 2～3 条短气泡连发，像真人聊天一样有长有短。`,
+                    );
+                  } else {
+                    lines.push(
+                      `【节奏防固化提醒】你最近连续 ${monotony.streak} 轮都固定发了 ${monotony.repeatedCount} 条气泡，听起来像固定模板！本轮请刻意换个条数——能一句话说完就直接只发 1 条（不调 im_send_bubbles），或只发 2 条（im_send_bubbles 发 1 句 + 收尾 1 句），像真人一样长短错落。`,
+                    );
+                  }
                 }
               }
             }

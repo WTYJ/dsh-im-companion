@@ -18,7 +18,7 @@ import { draftTargetFromConversation } from './route.mjs';
 import { createKeepAwakeManager } from './keep-awake.mjs';
 import { scanImportantDates } from './lunar.mjs';
 import { buildDiaryGuardHint, createDiaryActivityTracker } from './diary.mjs';
-import { buildInboundImageFormatHint } from './inbound-image.mjs';
+import { buildBareImagePlaceholderHint, buildInboundImageFormatHint } from './inbound-image.mjs';
 import { buildQqFaceHint } from './qq-face.mjs';
 import {
   createProactiveStateTracker, isManagedProactiveMessage, PROACTIVE_MARKER,
@@ -548,6 +548,7 @@ export function saveLiveConfig(baseConfig, patch = {}, syncFileGuard = applyFile
     typingDelay: { ...current.typingDelay, ...(patch?.typingDelay ?? {}) },
     sticker: { ...current.sticker, ...(patch?.sticker ?? {}) },
     qqFaceHint: { ...current.qqFaceHint, ...(patch?.qqFaceHint ?? {}) },
+    bareImageHint: { ...current.bareImageHint, ...(patch?.bareImageHint ?? {}) },
     proactiveGuard: { ...current.proactiveGuard, ...(patch?.proactiveGuard ?? {}) },
     fallbackTarget: { ...current.fallbackTarget, ...(patch?.fallbackTarget ?? {}) },
     fileGuard: { ...current.fileGuard, ...(patch?.fileGuard ?? {}) },
@@ -566,6 +567,7 @@ export function saveLiveConfig(baseConfig, patch = {}, syncFileGuard = applyFile
       typingDelay: next.typingDelay,
       sticker: next.sticker,
       qqFaceHint: next.qqFaceHint,
+      bareImageHint: next.bareImageHint,
       proactiveGuard: next.proactiveGuard,
       fallbackTarget: next.fallbackTarget,
       fileGuard: next.fileGuard,
@@ -596,17 +598,25 @@ function mountSettingsHttp(
   const registerRoute = () => webCtx.webServer.register({
     kind: 'exact',
     path: SETTINGS_ROUTE,
-    handler: async (request, response) => {
+    auth: 'required',
+    handler: async (request, response, peer) => {
       try {
-        const connection = getConnection();
-        if (typeof connection?.admit !== 'function') {
-          sendJson(response, 503, { ok: false, error: 'authentication-unavailable' });
-          return;
-        }
-        const admission = connection.admit(request);
-        if (admission?.peer?.principal?.kind !== 'owner') {
-          const status = admission?.rejection === 401 ? 401 : 403;
-          sendJson(response, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' });
+        let admittedPeer = peer;
+        if (admittedPeer === undefined) {
+          const connection = getConnection();
+          if (typeof connection?.admit !== 'function') {
+            sendJson(response, 503, { ok: false, error: 'authentication-unavailable' });
+            return;
+          }
+          const admission = connection.admit(request);
+          if (admission?.peer?.principal?.kind !== 'owner') {
+            const status = admission?.rejection === 401 ? 401 : 403;
+            sendJson(response, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' });
+            return;
+          }
+          admittedPeer = admission.peer;
+        } else if (admittedPeer?.principal?.kind !== 'owner') {
+          sendJson(response, 403, { ok: false, error: 'forbidden' });
           return;
         }
         if (request.method === 'GET') {
@@ -1983,12 +1993,21 @@ export function createCompanionPlugin({
               }
             }
 
+            const turnMessages = currentTurnMessages(agent, claimedInputs.get(agent));
             const inQq = described?.channel === 'qq' || (!described?.botId
-              && currentTurnMessages(agent, claimedInputs.get(agent)).some((msg) => /^qq-/i.test(msg?.source?.rpcId ?? '')));
+              && turnMessages.some((msg) => /^qq-/i.test(msg?.source?.rpcId ?? '')));
             if (cfg.qqFaceHint?.enabled !== false && inQq) {
               const faceHint = buildQqFaceHint(latestUserMessageTextOf(agent, claimedInputs.get(agent)));
               if (faceHint) {
                 lines.push(faceHint);
+              }
+            }
+
+            if (cfg.bareImageHint?.enabled !== false) {
+              const userMsgs = turnMessages.filter((msg) => isUserMessageSource(msg?.source));
+              const bareImageHint = buildBareImagePlaceholderHint(userMsgs);
+              if (bareImageHint) {
+                lines.push(bareImageHint);
               }
             }
 

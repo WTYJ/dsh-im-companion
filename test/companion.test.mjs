@@ -36,7 +36,7 @@ import { buildKeepAwakeCommand, buildSleepDisplayCommand, createKeepAwakeManager
 import { parseImportantDatesMarkdown, resolveNextLunarOccurrence, resolveNextSolarOccurrence, scanImportantDates } from '../lunar.mjs';
 import { buildQqFaceHint, extractQqFaceNames } from '../qq-face.mjs';
 import { buildDiaryGuardHint, diaryDateOf, sanitizeDiaryDirName } from '../diary.mjs';
-import { buildInboundImageFormatHint, detectImageFormatFromBytes } from '../inbound-image.mjs';
+import { buildBareImagePlaceholderHint, buildInboundImageFormatHint, detectImageFormatFromBytes } from '../inbound-image.mjs';
 import { PROACTIVE_MARKER, proactiveScope } from '../proactive.mjs';
 
 const ownerConnection = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
@@ -2339,4 +2339,171 @@ test('im_schedule_proactive deferUntilAwake defers to waking time even with quie
   assert.match(created[0].prompt, /中午问他睡醒没/);
   const schedParts = beijingDateParts(Date.parse(created[0].timing.at));
   assert.ok(schedParts.hours === 11 && schedParts.minutes >= 40 || schedParts.hours === 12 && schedParts.minutes <= 10);
+});
+
+test('settings route accepts DSH 0.3.0 webserver pre-admitted owner peer without re-calling connection.admit', async () => {
+  let registeredRoute = null;
+  createCompanionPlugin().apply(
+    {
+      webServer: {
+        register(route) {
+          registeredRoute = route;
+          return () => {};
+        },
+      },
+      // Simulate DSH 0.3.0 Cordis strict proxy where calling connection.admit() throws on uninjected sub-service
+      connection: {
+        admit() {
+          throw new Error('cannot get property "connection.authentication" without inject');
+        },
+      },
+    },
+    { configFile: false, fileGuard: { enabled: false } },
+  );
+  assert.equal(registeredRoute?.auth, 'required');
+
+  const callWithPeer = async (peer) => {
+    const req = { method: 'GET', headers: {} };
+    let body;
+    const res = { statusCode: 0, setHeader() {}, end(v) { body = JSON.parse(v); } };
+    await registeredRoute.handler(req, res, peer);
+    return { status: res.statusCode, body };
+  };
+
+  const guestRes = await callWithPeer({ principal: { kind: 'guest' } });
+  assert.equal(guestRes.status, 403);
+  assert.equal(guestRes.body.ok, false);
+
+  const ownerRes = await callWithPeer({ principal: { kind: 'owner' } });
+  assert.equal(ownerRes.status, 200);
+  assert.equal(ownerRes.body.ok, true);
+  assert.ok(ownerRes.body.settings);
+});
+
+test('buildBareImagePlaceholderHint clarifies bridge default bare-image placeholder without false positives', () => {
+  // 1. Standard bare-image message from @xmanrui/dsh-im (zh / en / ru)
+  for (const placeholder of ['请分析这张图片。', 'Analyze this image.', 'Проанализируйте это изображение.']) {
+    const hint = buildBareImagePlaceholderHint([
+      {
+        source: { kind: 'user', rpcId: 'qq-1' },
+        content: [
+          { type: 'text', text: placeholder },
+          { type: 'text', text: '图片 1（原图文件：demo.jpg）' },
+          { type: 'image', attachment: { mediaType: 'image/jpeg' } },
+        ],
+      },
+    ]);
+    assert.ok(hint);
+    assert.match(hint, /纯图消息占位词说明/);
+    assert.ok(hint.includes(placeholder));
+    assert.match(hint, /视为用户只发了图片没有配字/);
+  }
+
+  // 2. Quoted reply block (<dsh_im_reply>) + bare image + speaker label prefix
+  const replyGroupHint = buildBareImagePlaceholderHint([
+    {
+      source: { kind: 'user', rpcId: 'qq-2' },
+      content: [
+        { type: 'text', text: '<dsh_im_reply>\n{"text":"上次那张"}\n</dsh_im_reply>' },
+        { type: 'text', text: 'Alice: 请分析这张图片。' },
+        { type: 'image', attachment: { mediaType: 'image/png' } },
+      ],
+    },
+  ]);
+  assert.ok(replyGroupHint);
+  assert.match(replyGroupHint, /请分析这张图片。/);
+
+  // 3. Bare image + follow-up text message batched in the same turn
+  const batchedHint = buildBareImagePlaceholderHint([
+    {
+      source: { kind: 'user', rpcId: 'qq-3' },
+      content: [
+        { type: 'text', text: '请分析这张图片。' },
+        { type: 'image', attachment: { mediaType: 'image/jpeg' } },
+      ],
+    },
+    {
+      source: { kind: 'user', rpcId: 'qq-4' },
+      content: [{ type: 'text', text: '帮我算一下这顿花了多少钱' }],
+    },
+  ]);
+  assert.ok(batchedHint);
+  assert.match(batchedHint, /仅以用户实际发送的文字消息为准/);
+
+  // 4. Image-file fallback (<dsh_im_files> without direct image block)
+  const fallbackHint = buildBareImagePlaceholderHint([
+    {
+      source: { kind: 'user', rpcId: 'qq-5' },
+      content: [
+        { type: 'text', text: '请分析这张图片。' },
+        {
+          type: 'text',
+          text: '<dsh_im_files>\n{"files":[{"path":".dsh-im/inbound/a/01.jpg"}]}\n</dsh_im_files>',
+        },
+      ],
+    },
+  ]);
+  assert.ok(fallbackHint);
+
+  // 5. No false positives: image with user caption OR plain text without image
+  assert.equal(
+    buildBareImagePlaceholderHint([
+      {
+        source: { kind: 'user', rpcId: 'qq-6' },
+        content: [
+          { type: 'text', text: '帮我看看这个报错' },
+          { type: 'image', attachment: { mediaType: 'image/png' } },
+        ],
+      },
+    ]),
+    null,
+  );
+  assert.equal(
+    buildBareImagePlaceholderHint([
+      {
+        source: { kind: 'user', rpcId: 'qq-7' },
+        content: [{ type: 'text', text: '请分析这张图片。' }],
+      },
+    ]),
+    null,
+  );
+});
+
+test('bareImageHint integrates into IM systemPrompt, respects switch, and stays isolated from desktop sessions', () => {
+  const runCase = ({ enabled, isIm }) => {
+    const prompts = [];
+    createCompanionPlugin().apply(
+      {
+        dshIm: {
+          describeConversationSync: () => (isIm ? { botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' } : null),
+        },
+        tools: { register() {} },
+        systemPrompt: { context(p) { prompts.push(p); } },
+      },
+      { configFile: false, fileGuard: { enabled: false }, bareImageHint: { enabled } },
+    );
+    const agent = {
+      session: {
+        id: 'sess-bare-img',
+        events: [
+          { type: 'turn/start', data: { turn: 1 } },
+          {
+            type: 'user/message',
+            data: {
+              source: { kind: 'user', ...(isIm ? { rpcId: 'qq-img-1' } : {}) },
+              content: [
+                { type: 'text', text: '请分析这张图片。' },
+                { type: 'image', attachment: { mediaType: 'image/jpeg' } },
+              ],
+            },
+          },
+        ],
+      },
+    };
+    return prompts[0].text({ agent });
+  };
+
+  assert.match(runCase({ enabled: true, isIm: true }), /纯图消息占位词说明/);
+  assert.doesNotMatch(runCase({ enabled: false, isIm: true }), /纯图消息占位词说明/);
+  assert.equal(runCase({ enabled: true, isIm: false }), '');
 });

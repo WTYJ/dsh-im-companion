@@ -154,3 +154,91 @@ export function buildInboundImageFormatHint(workspaceDir, latestUserText) {
     .join('、');
   return `【入站图片格式防错提示】检测到本轮入站图片存在扩展名与真实格式不匹配：${details}。严禁直接对这些误标后缀的 .dsh-im/inbound/ 路径调用 read_image（会触发格式校验报错并在聊天框显示工具失败）；请直接依据消息内嵌的图片内容回复，若确需看高清细节，请改读系统提示中提供的无后缀归一化附件路径。`;
 }
+
+const BARE_IMAGE_PLACEHOLDERS = Object.freeze([
+  '请分析这张图片。',
+  'Analyze this image.',
+  'Проанализируйте это изображение.',
+]);
+const BARE_IMAGE_PLACEHOLDER_SET = new Set(BARE_IMAGE_PLACEHOLDERS);
+const INJECTED_BLOCK_RE = /^<(?:dsh_im_[a-z_]+)>/i;
+const DSH_IM_XML_TAG_RE = /<(dsh_im_[a-z_]+)>[\s\S]*?<\/\1>/gi;
+
+function matchBareImagePlaceholder(rawText) {
+  if (typeof rawText !== 'string') return null;
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  if (BARE_IMAGE_PLACEHOLDER_SET.has(trimmed)) return trimmed;
+  // Support group speaker-label prefix such as "Alice: 请分析这张图片。".
+  const colonIdx = trimmed.indexOf(': ');
+  if (colonIdx > 0 && colonIdx <= 64) {
+    const rest = trimmed.slice(colonIdx + 2).trim();
+    if (BARE_IMAGE_PLACEHOLDER_SET.has(rest)) return rest;
+  }
+  return null;
+}
+
+function hasImageAttachmentInContent(content) {
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      if (part?.type === 'image') return true;
+      if (part?.type === 'text' && typeof part.text === 'string' && part.text.includes('<dsh_im_files>')) {
+        const paths = extractInboundFilePaths(part.text);
+        if (paths.some((p) => Boolean(EXT_TO_FORMAT[extname(p).toLowerCase()]))) return true;
+      }
+    }
+    return false;
+  }
+  if (typeof content === 'string' && content.includes('<dsh_im_files>')) {
+    const paths = extractInboundFilePaths(content);
+    return paths.some((p) => Boolean(EXT_TO_FORMAT[extname(p).toLowerCase()]));
+  }
+  return false;
+}
+
+function firstBodyTextOfContent(content) {
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      if (part?.type !== 'text' || typeof part.text !== 'string') continue;
+      const trimmed = part.text.trim();
+      if (!trimmed || INJECTED_BLOCK_RE.test(trimmed)) continue;
+      return trimmed;
+    }
+    return '';
+  }
+  if (typeof content === 'string') {
+    const stripped = content.replace(DSH_IM_XML_TAG_RE, '').trim();
+    if (!stripped) return '';
+    return stripped.split(/\r?\n/, 1)[0].trim();
+  }
+  return '';
+}
+
+/**
+ * Detect when `@xmanrui/dsh-im` auto-filled its default bare-image placeholder
+ * (e.g. "请分析这张图片。") because the user sent an image without caption text.
+ * Returns an on-demand systemPrompt clarification only when triggered; null otherwise.
+ */
+export function buildBareImagePlaceholderHint(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return null;
+  let matchedPlaceholder = null;
+  let hasOtherUserText = false;
+
+  for (const msg of messages) {
+    const content = msg?.content;
+    const hasImage = hasImageAttachmentInContent(content);
+    const bodyText = firstBodyTextOfContent(content);
+    const placeholder = hasImage ? matchBareImagePlaceholder(bodyText) : null;
+    if (placeholder) {
+      if (!matchedPlaceholder) matchedPlaceholder = placeholder;
+    } else if (bodyText) {
+      hasOtherUserText = true;
+    }
+  }
+
+  if (!matchedPlaceholder) return null;
+  if (hasOtherUserText) {
+    return `【纯图消息占位词说明】本轮图片消息中附带的「${matchedPlaceholder}」是 IM 桥接插件在发送无配字图片时自动填充的默认占位文本，并非用户本人所写；请忽略该占位词，仅以用户实际发送的文字消息为准来理解对方意图。`;
+  }
+  return `【纯图消息占位词说明】本轮消息中的「${matchedPlaceholder}」是 IM 桥接插件在用户仅发送图片、未附带文字时自动填充的默认占位文本，并不代表用户明确要求你分析图片或逐条复述图中文字与数字；请将其视为用户只发了图片没有配字，按正常对话方式自然回应。`;
+}

@@ -45,6 +45,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   qqFaceHint: Object.freeze({
     enabled: true,
   }),
+  bareImageHint: Object.freeze({
+    enabled: true,
+  }),
   proactiveGuard: Object.freeze({
     enabled: true,
     maxUnreplied: 3,
@@ -127,6 +130,7 @@ export function normalizeConfig(raw = {}) {
   const td = mergeSection(DEFAULT_CONFIG.typingDelay, src.typingDelay);
   const st = mergeSection(DEFAULT_CONFIG.sticker, src.sticker);
   const qfh = mergeSection(DEFAULT_CONFIG.qqFaceHint, src.qqFaceHint);
+  const bih = mergeSection(DEFAULT_CONFIG.bareImageHint, src.bareImageHint);
   const pg = mergeSection(DEFAULT_CONFIG.proactiveGuard, src.proactiveGuard);
   const ft = mergeSection(DEFAULT_CONFIG.fallbackTarget, src.fallbackTarget);
   const fg = mergeSection(DEFAULT_CONFIG.fileGuard, src.fileGuard);
@@ -188,6 +192,9 @@ export function normalizeConfig(raw = {}) {
     },
     qqFaceHint: {
       enabled: boolOr(qfh.enabled, DEFAULT_CONFIG.qqFaceHint.enabled),
+    },
+    bareImageHint: {
+      enabled: boolOr(bih.enabled, DEFAULT_CONFIG.bareImageHint.enabled),
     },
     proactiveGuard: {
       enabled: boolOr(pg.enabled, DEFAULT_CONFIG.proactiveGuard.enabled),
@@ -260,6 +267,7 @@ export function resolveLiveConfig(baseConfig) {
       typingDelay: mergeSection(baseConfig.typingDelay, raw.typingDelay),
       sticker: mergeSection(baseConfig.sticker, raw.sticker),
       qqFaceHint: mergeSection(baseConfig.qqFaceHint, raw.qqFaceHint),
+      bareImageHint: mergeSection(baseConfig.bareImageHint, raw.bareImageHint),
       proactiveGuard: mergeSection(baseConfig.proactiveGuard, raw.proactiveGuard),
       fallbackTarget: mergeSection(baseConfig.fallbackTarget, raw.fallbackTarget),
       fileGuard: mergeSection(baseConfig.fileGuard, raw.fileGuard),

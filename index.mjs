@@ -23,6 +23,7 @@ import { scanImportantDates } from './lunar.mjs';
 import { buildDiaryGuardHint, createDiaryActivityTracker } from './diary.mjs';
 import { buildBareImagePlaceholderHint, buildInboundImageFormatHint } from './inbound-image.mjs';
 import { buildQqFaceHint } from './qq-face.mjs';
+import { countCompletedTurns, createRecentChatTracker } from './recent-chat.mjs';
 import {
   createProactiveStateTracker, extractManagedScheduleIds, isManagedProactiveMessage,
   isManagedProactivePrompt, PROACTIVE_MARKER, proactiveScope, withoutManagedProactiveMessages,
@@ -655,65 +656,93 @@ export function installSessionEventObserver(eventCtx, proactiveTracker, getConfi
   if (typeof eventCtx?.on !== 'function') return null;
   const turnStates = new Map();
 
+  const initTurnState = (sessionId, session, event, turn = 0) => ({
+    turn,
+    turnKey: `${sessionId}\u0000${turn}`,
+    sawUser: false,
+    sawProactive: false,
+    sawOrdinarySchedule: false,
+    hasAnswer: false,
+    userContents: [],
+    bubbleCalls: new Map(),
+    sentBubbles: [],
+    lastAssistantText: '',
+    isIm: typeof isImSession === 'function' ? Boolean(isImSession(sessionId, session, event)) : true,
+  });
+
   return eventCtx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);
     if (!sessionId || !event?.type || (event.surfaceOp && event.surfaceOp !== 'append')) return;
 
     if (event.type === 'turn/start') {
       const turn = Number.isInteger(event.data?.turn) ? event.data.turn : 0;
-      turnStates.set(sessionId, {
-        turn,
-        turnKey: `${sessionId}\u0000${turn}`,
-        sawUser: false,
-        sawProactive: false,
-        sawOrdinarySchedule: false,
-        hasAnswer: false,
-        isIm: typeof isImSession === 'function' ? Boolean(isImSession(sessionId, session, event)) : true,
-      });
+      turnStates.set(sessionId, initTurnState(sessionId, session, event, turn));
       return;
     }
 
     if (event.type === 'user/message') {
       let st = turnStates.get(sessionId);
       if (!st) {
-        st = {
-          turn: 0,
-          turnKey: `${sessionId}\u00000`,
-          sawUser: false,
-          sawProactive: false,
-          sawOrdinarySchedule: false,
-          hasAnswer: false,
-          isIm: typeof isImSession === 'function' ? Boolean(isImSession(sessionId, session, event)) : true,
-        };
+        st = initTurnState(sessionId, session, event, 0);
         turnStates.set(sessionId, st);
       } else if (!st.isIm && typeof isImSession === 'function' && isImSession(sessionId, session, event)) {
         st.isIm = true;
       }
       if (!st.isIm) return;
       const src = event.data?.source;
+      const msgContent = event.data?.content ?? event.data?.message?.content;
       if (src?.kind === 'schedule') {
-        if (isManagedProactiveMessage({ source: src, content: event.data.content ?? event.data.message?.content })) {
+        if (isManagedProactiveMessage({ source: src, content: msgContent })) {
           st.sawProactive = true;
         } else {
           st.sawOrdinarySchedule = true;
         }
-      } else if (isUserMessageSource(src) && !st.sawUser) {
-        st.sawUser = true;
-        proactiveTracker.releaseProactive(st.turnKey);
-        const cfg = getConfig();
-        if (cfg.enabled && cfg.proactiveGuard.enabled) {
-          proactiveTracker.onUserTurn(scopeForSession?.(sessionId), sessionId);
+      } else if (isUserMessageSource(src)) {
+        if (msgContent !== undefined) st.userContents.push(msgContent);
+        if (!st.sawUser) {
+          st.sawUser = true;
+          proactiveTracker.releaseProactive(st.turnKey);
+          const cfg = getConfig();
+          if (cfg.enabled && cfg.proactiveGuard.enabled) {
+            proactiveTracker.onUserTurn(scopeForSession?.(sessionId), sessionId);
+          }
+          onUserImActivity?.(sessionId, session);
         }
-        onUserImActivity?.(sessionId, session);
       }
       return;
     }
 
     const st = turnStates.get(sessionId);
     if (st?.isIm) {
-      if (event.type === 'tool/call') st.hasAnswer = false;
+      if (event.type === 'tool/call') {
+        st.hasAnswer = false;
+        if (event.data?.name === 'im_send_bubbles' && event.data.callId) {
+          try {
+            const parsed = JSON.parse(event.data.arguments || '{}');
+            if (Array.isArray(parsed?.messages)) st.bubbleCalls.set(event.data.callId, parsed.messages);
+          } catch {
+            // Ignore malformed tool args.
+          }
+        }
+      }
+      if (event.type === 'tool/result') {
+        const message = event.data?.message;
+        const callId = message?.toolCallId ?? message?.source?.callId ?? event.data?.callId;
+        const queued = callId ? st.bubbleCalls.get(callId) : null;
+        if (queued) {
+          st.bubbleCalls.delete(callId);
+          const sentCount = event.data?.meta?.sentCount;
+          if (!message?.isError && Number.isSafeInteger(sentCount) && sentCount > 0) {
+            st.sentBubbles.push(...queued.slice(0, sentCount));
+          }
+        }
+      }
       if (event.type === 'assistant/message' && !event.data?.interrupted) {
-        st.hasAnswer ||= Boolean(extractContentText(event.data?.message?.content ?? event.data?.content).trim());
+        const text = extractContentText(event.data?.message?.content ?? event.data?.content).trim();
+        if (text) {
+          st.hasAnswer = true;
+          st.lastAssistantText = text;
+        }
       }
     }
 
@@ -730,7 +759,15 @@ export function installSessionEventObserver(eventCtx, proactiveTracker, getConfi
       }
       if (st) {
         proactiveTracker.releaseProactive(st.turnKey);
-        onTurnEnd?.(st.turnKey, completed && st.hasAnswer);
+        onTurnEnd?.(st.turnKey, completed && st.hasAnswer, {
+          sessionId,
+          isIm: st.isIm,
+          sawUser: st.sawUser,
+          sawProactive: st.sawProactive,
+          userContents: st.userContents,
+          sentBubbles: st.sentBubbles,
+          finalText: st.lastAssistantText,
+        });
       }
       turnStates.delete(sessionId);
     }
@@ -1178,6 +1215,10 @@ export function createCompanionPlugin({
         stateFile: siblingStateFile(baseConfig, 'diary-activity.json'),
         nowFn,
       });
+      const recentChatTracker = createRecentChatTracker({
+        stateFile: siblingStateFile(baseConfig, 'recent-chat-handoff.json'),
+        nowFn,
+      });
       const keepAwakeManager = keepAwakeFactory({ logger });
 
       const getConfig = () => resolveLiveConfig(baseConfig);
@@ -1208,11 +1249,29 @@ export function createCompanionPlugin({
           const sessWs = sessionWorkspaceOf(session) ?? boundWorkspaces.get(sessionId) ?? null;
           if (sessWs) diaryActivityTracker.recordActivity(sessWs, cfg.diaryGuard.cutoffHour);
         },
-        onTurnEnd(turnKey, completed) {
+        onTurnEnd(turnKey, completed, summary) {
           bubbleTurns.delete(turnKey);
           const notice = handoffTurns.get(turnKey);
           if (completed && notice) supersededTracker.confirmHandoffNotice(notice);
           handoffTurns.delete(turnKey);
+          if (completed && summary?.isIm && summary.sessionId) {
+            const cfg = getConfig();
+            if (cfg.enabled && cfg.sessionSwitchGuard?.enabled && cfg.sessionSwitchGuard?.handoffRecentChat !== false) {
+              const described = scopedConversation(summary.sessionId);
+              if (described?.botId && described.conversationKey) {
+                recentChatTracker.recordTurn({
+                  botId: described.botId,
+                  conversationKey: described.conversationKey,
+                  sessionId: summary.sessionId,
+                  sawProactive: summary.sawProactive,
+                  userContents: summary.userContents,
+                  assistantParts: [...(summary.sentBubbles ?? []), summary.finalText],
+                  maxTurns: cfg.sessionSwitchGuard.recentChatMaxTurns,
+                  maxAgeHours: cfg.sessionSwitchGuard.recentChatMaxAgeHours,
+                });
+              }
+            }
+          }
         },
       };
 
@@ -1901,6 +1960,21 @@ export function createCompanionPlugin({
                 lines.push(
                   `【新会话提醒交接】刚才被切换掉的旧会话中曾有未触发的定时提醒：${descList}。如果其中有主人明确约定的重要事项提醒，可按需在本新会话重新定一下；普通闲聊主动提醒无需照搬。`,
                 );
+              }
+            }
+
+            if (described?.botId && described.conversationKey && cfg.sessionSwitchGuard?.enabled
+              && cfg.sessionSwitchGuard?.handoffRecentChat !== false) {
+              const recentHandoff = recentChatTracker.buildHandoffHint({
+                botId: described.botId,
+                conversationKey: described.conversationKey,
+                currentSessionId: sessionId,
+                currentCompletedTurns: countCompletedTurns(snapshotEventsOf(agent)),
+                maxTurns: cfg.sessionSwitchGuard.recentChatMaxTurns,
+                maxAgeHours: cfg.sessionSwitchGuard.recentChatMaxAgeHours,
+              });
+              if (recentHandoff) {
+                lines.push(recentHandoff);
               }
             }
 

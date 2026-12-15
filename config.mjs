@@ -99,6 +99,9 @@ export const DEFAULT_CONFIG = Object.freeze({
     blockFallbackDelivery: true,
     handoffPendingNotice: true,
     autoCleanOldSchedules: true,
+    handoffRecentChat: true,
+    recentChatMaxTurns: 8,
+    recentChatMaxAgeHours: 18,
   }),
   toolErrorGuard: Object.freeze({
     enabled: true,
@@ -301,6 +304,13 @@ export function normalizeConfig(raw = {}) {
       blockFallbackDelivery: boolOr(ssg.blockFallbackDelivery, DEFAULT_CONFIG.sessionSwitchGuard.blockFallbackDelivery),
       handoffPendingNotice: boolOr(ssg.handoffPendingNotice, DEFAULT_CONFIG.sessionSwitchGuard.handoffPendingNotice),
       autoCleanOldSchedules: boolOr(ssg.autoCleanOldSchedules, DEFAULT_CONFIG.sessionSwitchGuard.autoCleanOldSchedules),
+      handoffRecentChat: boolOr(ssg.handoffRecentChat, DEFAULT_CONFIG.sessionSwitchGuard.handoffRecentChat),
+      recentChatMaxTurns: Math.floor(
+        numOr(ssg.recentChatMaxTurns, DEFAULT_CONFIG.sessionSwitchGuard.recentChatMaxTurns, { min: 2, max: 20 }),
+      ),
+      recentChatMaxAgeHours: Math.floor(
+        numOr(ssg.recentChatMaxAgeHours, DEFAULT_CONFIG.sessionSwitchGuard.recentChatMaxAgeHours, { min: 1, max: 48 }),
+      ),
     },
     toolErrorGuard: {
       enabled: boolOr(teg.enabled, DEFAULT_CONFIG.toolErrorGuard.enabled),

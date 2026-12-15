@@ -4,6 +4,7 @@ companion-settings.json
 proactive-state.json
 superseded-sessions.json
 diary-activity.json
+recent-chat-handoff.json
 *.bak
 *.log
 .DS_Store

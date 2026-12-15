@@ -38,6 +38,7 @@ import { parseImportantDatesMarkdown, resolveNextLunarOccurrence, resolveNextSol
 import { buildQqFaceHint, extractQqFaceNames } from '../qq-face.mjs';
 import { buildDiaryGuardHint, diaryDateOf, sanitizeDiaryDirName } from '../diary.mjs';
 import { buildBareImagePlaceholderHint, buildInboundImageFormatHint, detectImageFormatFromBytes } from '../inbound-image.mjs';
+import { createRecentChatTracker, summarizeAssistantParts, summarizeUserContents } from '../recent-chat.mjs';
 import { PROACTIVE_MARKER, proactiveScope } from '../proactive.mjs';
 
 const ownerConnection = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
@@ -2739,4 +2740,114 @@ test('clockHint and plainLinkHint inject exact Beijing clock and plain-link guid
   assert.doesNotMatch(noLink, /IM 文本格式提示/);
 
   assert.equal(runCase({ clockOn: true, linkOn: true, isIm: false }), '');
+});
+
+test('recentChat handoff sanitizes XML/bare-image noise, bridges consecutive /new switches, fades after 6 turns, and stays isolated from desktop', () => {
+  assert.equal(
+    summarizeUserContents([
+      [
+        { type: 'text', text: '<dsh_im_reply_to>{"content":"old"}</dsh_im_reply_to>' },
+        { type: 'text', text: '请分析这张图片。' },
+        { type: 'text', text: '图片 1（原图文件：a.png）' },
+        { type: 'image', attachment: { mediaType: 'image/jpeg' } },
+        { type: 'text', text: '图片原文件已保存到工作区，文件清单中的图片序号与本条消息一致。' },
+        { type: 'text', text: '<dsh_im_files>{"files":[]}</dsh_im_files>' },
+      ],
+    ]),
+    '（发了一张图片）',
+  );
+  assert.equal(
+    summarizeAssistantParts(['主人～晚饭吃了什么呀', '肚子今天应该彻底好了吧～']),
+    '主人～晚饭吃了什么呀 / 肚子今天应该彻底好了吧～',
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-im-recent-chat-'));
+  try {
+    let now = Date.parse('2026-12-15T05:47:00Z'); // 12-15 13:47 Beijing
+    const configFile = join(dir, 'companion-settings.json');
+    const listeners = new Map();
+    const prompts = [];
+    let activeSession = 'sess-old';
+
+    const ctx = {
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+        return () => {};
+      },
+      dshIm: {
+        describeConversationSync: (sid) => (
+          ['sess-old', 'sess-mid', 'sess-new'].includes(sid)
+            ? { botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' }
+            : null
+        ),
+      },
+      tools: { register() {} },
+      systemPrompt: { context(p) { prompts.push(p); } },
+    };
+
+    createCompanionPlugin({ nowFn: () => now }).apply(ctx, {
+      configFile,
+      fileGuard: { enabled: false },
+      sessionSwitchGuard: { enabled: true, handoffRecentChat: true, recentChatMaxTurns: 8, recentChatMaxAgeHours: 18 },
+    });
+
+    const emit = (sid, event) => {
+      for (const fn of listeners.get('session/event') ?? []) fn({ id: sid }, event);
+    };
+
+    // Turn 1 in sess-old: user says stomach is basically fine, bot replies with 1 bubble + final
+    emit('sess-old', { type: 'turn/start', data: { turn: 1 } });
+    emit('sess-old', {
+      type: 'user/message',
+      data: { source: { kind: 'user', rpcId: 'qq-1' }, content: [{ type: 'text', text: '今天应该没啥明显感觉了' }] },
+    });
+    emit('sess-old', {
+      type: 'tool/call',
+      data: { name: 'im_send_bubbles', callId: 'c1', arguments: JSON.stringify({ messages: ['那就太好了'] }) },
+    });
+    emit('sess-old', {
+      type: 'tool/result',
+      data: { message: { toolCallId: 'c1' }, meta: { sentCount: 1 } },
+    });
+    emit('sess-old', {
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '看来总算养回来了' }] } },
+    });
+    emit('sess-old', { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+
+    // Inside sess-old itself: must NOT self-echo handoff
+    const oldPrompt = prompts[0].text({ agent: { session: { id: 'sess-old', events: [] } } });
+    assert.doesNotMatch(oldPrompt, /上一会话近期聊天交接/);
+
+    // Two consecutive /new switches (sess-old -> empty sess-mid -> sess-new) 3 hours later
+    now += 3 * 3_600_000;
+    activeSession = 'sess-new';
+    const newPromptT1 = prompts[0].text({ agent: { session: { id: activeSession, events: [] } } });
+    assert.match(newPromptT1, /上一会话近期聊天交接/);
+    assert.match(newPromptT1, /12-15 13:47 对方：今天应该没啥明显感觉了 ｜ 我：那就太好了 \/ 看来总算养回来了/);
+
+    // After 6 completed turns in sess-new, handoff fades out cleanly
+    const sixCompleted = Array.from({ length: 6 }, (_, i) => ({
+      type: 'turn/end',
+      data: { turn: i + 1, reason: { kind: 'completed' } },
+    }));
+    const newPromptT7 = prompts[0].text({ agent: { session: { id: activeSession, events: sixCompleted } } });
+    assert.doesNotMatch(newPromptT7, /上一会话近期聊天交接/);
+
+    // After >18 hours, expired turns are pruned
+    const reloaded = createRecentChatTracker({
+      stateFile: join(dir, 'recent-chat-handoff.json'),
+      nowFn: () => now + 19 * 3_600_000,
+    });
+    assert.equal(
+      reloaded.buildHandoffHint({ botId: 'bot1', conversationKey: 'c2c:U1', currentSessionId: 'sess-next' }),
+      null,
+    );
+
+    // Desktop session stays 100% isolated
+    assert.equal(prompts[0].text({ agent: { session: { id: 'desktop-session', events: [] } } }), '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

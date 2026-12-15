@@ -28,6 +28,7 @@ import {
   computeTailPauseMs,
   computeTypingDelayMs,
   computeWakeUpProactiveTimestamp,
+  formatBeijingClock,
   isInQuietHours,
   normalizeConfig,
 } from '../config.mjs';
@@ -2690,4 +2691,52 @@ test('recentReplyGuard blocks stale proactive poke shortly after user chat, auto
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('clockHint and plainLinkHint inject exact Beijing clock and plain-link guidance on IM, respect switches, and stay isolated from desktop', () => {
+  const ts = Date.parse('2026-12-15T05:51:00Z'); // 2026-12-15 Tue 13:51 Beijing
+  assert.equal(formatBeijingClock(ts), '2026-12-15 周二 13:51');
+
+  const runCase = ({ clockOn, linkOn, isIm }) => {
+    const prompts = [];
+    createCompanionPlugin({ nowFn: () => ts }).apply(
+      {
+        dshIm: {
+          describeConversationSync: () => (isIm ? { botId: 'bot1', channel: 'qq', conversationKey: 'c2c:U1' } : null),
+        },
+        tools: { register() {} },
+        systemPrompt: { context(p) { prompts.push(p); } },
+      },
+      {
+        configFile: false,
+        fileGuard: { enabled: false },
+        clockHint: { enabled: clockOn },
+        plainLinkHint: { enabled: linkOn },
+      },
+    );
+    const agent = {
+      session: {
+        id: 'sess-clock-link',
+        events: [
+          { type: 'turn/start', data: { turn: 1 } },
+          { type: 'user/message', data: { source: { kind: 'user', ...(isIm ? { rpcId: 'qq-1' } : {}) }, content: [{ type: 'text', text: '在吗' }] } },
+        ],
+      },
+    };
+    return prompts[0].text({ agent });
+  };
+
+  const fullIm = runCase({ clockOn: true, linkOn: true, isIm: true });
+  assert.match(fullIm, /当前北京时间：2026-12-15 周二 13:51/);
+  assert.match(fullIm, /IM 文本格式提示：聊天框不渲染 Markdown 链接语法/);
+
+  const noClock = runCase({ clockOn: false, linkOn: true, isIm: true });
+  assert.doesNotMatch(noClock, /当前北京时间：/);
+  assert.match(noClock, /IM 文本格式提示/);
+
+  const noLink = runCase({ clockOn: true, linkOn: false, isIm: true });
+  assert.match(noLink, /当前北京时间：2026-12-15 周二 13:51/);
+  assert.doesNotMatch(noLink, /IM 文本格式提示/);
+
+  assert.equal(runCase({ clockOn: true, linkOn: true, isIm: false }), '');
 });

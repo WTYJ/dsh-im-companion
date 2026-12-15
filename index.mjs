@@ -11,6 +11,7 @@ import {
   computeTailPauseMs,
   computeTypingDelayMs,
   computeWakeUpProactiveTimestamp,
+  formatBeijingClock,
   mergeConfigSections,
   normalizeConfig,
   pickPersistedConfig,
@@ -1903,6 +1904,12 @@ export function createCompanionPlugin({
               }
             }
 
+            if (cfg.clockHint?.enabled !== false) {
+              lines.push(
+                `当前北京时间：${formatBeijingClock(nowFn())}（24小时制；请以此为准判断当下时段，勿将定时报文中的 UTC 时间或下文建议的下一次提醒时刻误当成当前时间）。`,
+              );
+            }
+
             if (cfg.fileGuard.enabled && (isBoundIm || isProtectedWs)) {
               lines.push(
                 `核心文件只读锁已开启：请保护 ${cfg.fileGuard.protectedFiles.join('、')}，把新记忆写入 记忆.md 或 日记/。`,
@@ -1951,11 +1958,11 @@ export function createCompanionPlugin({
                   );
                 } else if (autoRemind && activeSchedules && activeSchedules.length > 0) {
                   lines.push(
-                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；当前已有 ${activeSchedules.length} 个待触发定时提醒，无需重复创建主动聊天任务（若对方此时明确说去睡/晚安，可调用 im_schedule_proactive 并传 deferUntilAwake: true，自动将已有主动聊天顺延到 ${cfg.proactiveGuard.quietEnd} 后，切勿手动删掉留白）；后续新建主动提醒请参考北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
+                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；当前已有 ${activeSchedules.length} 个待触发定时提醒，无需重复创建主动聊天任务（若对方此时明确说去睡/晚安，可调用 im_schedule_proactive 并传 deferUntilAwake: true，自动将已有主动聊天顺延到 ${cfg.proactiveGuard.quietEnd} 后，切勿手动删掉留白）；下一次新建主动提醒的未来建议时刻为北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
                   );
                 } else {
                   lines.push(
-                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；每隔约 ${cooldownH} 小时可主动找他一次，若要定下一次主动提醒，建议选在北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
+                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；每隔约 ${cooldownH} 小时可主动找他一次，若要定下一次主动提醒，未来建议时刻为北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
                   );
                 }
               }
@@ -2013,6 +2020,12 @@ export function createCompanionPlugin({
               if (bareImageHint) {
                 lines.push(bareImageHint);
               }
+            }
+
+            if (cfg.plainLinkHint?.enabled !== false) {
+              lines.push(
+                'IM 文本格式提示：聊天框不渲染 Markdown 链接语法，转述查到的资料时请用自然口吻简短说清，不要在回复中输出 [标题](网址) 或“来源：”链接列表（除非对方明确要网址）。',
+              );
             }
 
             if (cfg.importantDates.enabled) {

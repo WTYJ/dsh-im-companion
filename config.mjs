@@ -48,6 +48,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   bareImageHint: Object.freeze({
     enabled: true,
   }),
+  plainLinkHint: Object.freeze({
+    enabled: true,
+  }),
+  clockHint: Object.freeze({
+    enabled: true,
+  }),
   proactiveGuard: Object.freeze({
     enabled: true,
     maxUnreplied: 3,
@@ -127,6 +133,8 @@ export const CONFIG_SECTION_KEYS = Object.freeze([
   'sticker',
   'qqFaceHint',
   'bareImageHint',
+  'plainLinkHint',
+  'clockHint',
   'proactiveGuard',
   'fallbackTarget',
   'fileGuard',
@@ -166,6 +174,8 @@ export function normalizeConfig(raw = {}) {
   const st = mergeSection(DEFAULT_CONFIG.sticker, src.sticker);
   const qfh = mergeSection(DEFAULT_CONFIG.qqFaceHint, src.qqFaceHint);
   const bih = mergeSection(DEFAULT_CONFIG.bareImageHint, src.bareImageHint);
+  const plh = mergeSection(DEFAULT_CONFIG.plainLinkHint, src.plainLinkHint);
+  const ch = mergeSection(DEFAULT_CONFIG.clockHint, src.clockHint);
   const pg = mergeSection(DEFAULT_CONFIG.proactiveGuard, src.proactiveGuard);
   const ft = mergeSection(DEFAULT_CONFIG.fallbackTarget, src.fallbackTarget);
   const fg = mergeSection(DEFAULT_CONFIG.fileGuard, src.fileGuard);
@@ -230,6 +240,12 @@ export function normalizeConfig(raw = {}) {
     },
     bareImageHint: {
       enabled: boolOr(bih.enabled, DEFAULT_CONFIG.bareImageHint.enabled),
+    },
+    plainLinkHint: {
+      enabled: boolOr(plh.enabled, DEFAULT_CONFIG.plainLinkHint.enabled),
+    },
+    clockHint: {
+      enabled: boolOr(ch.enabled, DEFAULT_CONFIG.clockHint.enabled),
     },
     proactiveGuard: {
       enabled: boolOr(pg.enabled, DEFAULT_CONFIG.proactiveGuard.enabled),
@@ -360,6 +376,17 @@ export function beijingDateParts(ts) {
     minuteOfDay: hours * 60 + minutes,
     formatted: `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`,
   };
+}
+
+const BEIJING_WEEKDAYS = Object.freeze(['周日', '周一', '周二', '周三', '周四', '周五', '周六']);
+
+export function formatBeijingClock(ts) {
+  const { utc8, formatted } = beijingDateParts(ts);
+  const y = utc8.getUTCFullYear();
+  const m = String(utc8.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(utc8.getUTCDate()).padStart(2, '0');
+  const wd = BEIJING_WEEKDAYS[utc8.getUTCDay()] ?? '';
+  return `${y}-${m}-${d} ${wd} ${formatted}`;
 }
 
 export function isInQuietHours(ts, guardConfig) {

@@ -1788,7 +1788,7 @@ export function createCompanionPlugin({
           && cfg.proactiveGuard.autoRemindWhenEmpty && typeof activeSchedule?.create === 'function';
         tools.register({
           name: 'im_schedule_proactive',
-          description: 'Schedule one companion-initiated chat when this IM chat has no active reminders. Optionally pass a short topic memo, or set deferUntilAwake=true when the user explicitly says they are going to sleep (replaces any existing plugin proactive reminder and defers until after waking time without touching user alarms). Use normal DSH schedule tools for reminders requested by the user.',
+          description: 'Schedule one companion-initiated chat when this IM chat has no active plugin proactive chat reminder (user-created alarms do not block this). Optionally pass a short topic memo, or set deferUntilAwake=true when the user explicitly says they are going to sleep (replaces any existing plugin proactive reminder and defers until after waking time without touching user alarms). Use normal DSH schedule tools for reminders requested by the user.',
           parameters: {
             type: 'object',
             properties: {
@@ -1832,23 +1832,21 @@ export function createCompanionPlugin({
               const deferUntilAwake = args?.deferUntilAwake === true;
               const existing = await findActiveSchedules(sessionId);
               if (existing === null) return declined('Active reminders could not be checked.');
-              if (!deferUntilAwake && existing.length > 0) {
-                return declined('This session already has an active reminder.');
+              const managedExisting = existing.filter(isManagedProactiveTask);
+              if (!deferUntilAwake && managedExisting.length > 0) {
+                return declined('This session already has an active proactive chat reminder.');
               }
               const live = getConfig();
               const state = proactiveTracker.getState(scope, sessionId);
               if (!autoScheduleEnabled(live) || supersededTracker.isSuperseded(sessionId)
                 || state.unrepliedCount >= live.proactiveGuard.maxUnreplied) return declined('Proactive scheduling is paused.');
-              if (deferUntilAwake) {
-                const managedExisting = existing.filter(isManagedProactiveTask);
-                if (managedExisting.length > 0) {
-                  if (typeof activeSchedule?.edit !== 'function') {
-                    return declined('Existing proactive reminder could not be replaced.');
-                  }
-                  for (const task of managedExisting) {
-                    const id = task?.id ?? task?.record?.id;
-                    if (id) await activeSchedule.edit({ id, action: 'delete' }, sessionId, exec?.signal);
-                  }
+              if (deferUntilAwake && managedExisting.length > 0) {
+                if (typeof activeSchedule?.edit !== 'function') {
+                  return declined('Existing proactive reminder could not be replaced.');
+                }
+                for (const task of managedExisting) {
+                  const id = task?.id ?? task?.record?.id;
+                  if (id) await activeSchedule.edit({ id, action: 'delete' }, sessionId, exec?.signal);
                 }
               }
               const nextTs = deferUntilAwake
@@ -2023,16 +2021,19 @@ export function createCompanionPlugin({
                   ? readActiveSchedulesForSession(sessionId, scheduleFilePath)
                     ?? (cachedCheck?.turnKey === turnKey ? cachedCheck.schedules : null)
                   : null;
-                if (autoRemind && activeSchedules && activeSchedules.length === 0) {
+                const activeManagedSchedules = Array.isArray(activeSchedules)
+                  ? activeSchedules.filter(isManagedProactiveTask)
+                  : null;
+                if (autoRemind && activeManagedSchedules && activeManagedSchedules.length === 0) {
                   lines.push(
                     `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；每隔约 ${cooldownH} 小时可主动找他一次。`,
                   );
                   lines.push(
                     `【当前无待触发主动提醒】请调用 im_schedule_proactive 安排一条单次主动聊天提醒（可顺手传简短 topic 备忘，时间会自动选好非整点；若对方明确说去睡/晚安，传 deferUntilAwake: true 即可自动顺延到预计睡醒时间 ${cfg.proactiveGuard.quietEnd} 之后，切勿手动删除插件主动任务导致断链）。用户明确要求的提醒仍使用 DSH 的普通定时工具。`,
                   );
-                } else if (autoRemind && activeSchedules && activeSchedules.length > 0) {
+                } else if (autoRemind && activeManagedSchedules && activeManagedSchedules.length > 0) {
                   lines.push(
-                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；当前已有 ${activeSchedules.length} 个待触发定时提醒，无需重复创建主动聊天任务（若对方此时明确说去睡/晚安，可调用 im_schedule_proactive 并传 deferUntilAwake: true，自动将已有主动聊天顺延到 ${cfg.proactiveGuard.quietEnd} 后，切勿手动删掉留白）；下一次新建主动提醒的未来建议时刻为北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
+                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；当前已有 ${activeManagedSchedules.length} 个待触发主动聊天提醒，无需重复创建（若对方此时明确说去睡/晚安，可调用 im_schedule_proactive 并传 deferUntilAwake: true，自动将已有主动聊天顺延到 ${cfg.proactiveGuard.quietEnd} 后，切勿手动删掉留白）；下一次新建主动提醒的未来建议时刻为北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
                   );
                 } else {
                   lines.push(

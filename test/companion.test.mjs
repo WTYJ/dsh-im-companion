@@ -1693,13 +1693,17 @@ test('non-round proactive timestamps, zero-schedule chain guard, and bubble mono
     assert.match(pZero, /im_schedule_proactive/);
     assert.match(pZero, /节奏防固化提醒/);
 
-    // Now add an active schedule for sess-chain -> chain-guard disappears
+    // Now add an active plugin-managed proactive schedule for sess-chain -> chain-guard disappears
     writeFileSync(
       schedPath,
       JSON.stringify({
         tables: {
           tasks: {
-            t1: { status: 'active', target: { sessionId: 'sess-chain' }, record: { id: 't1', title: '主动聊天' } },
+            t1: {
+              status: 'active',
+              target: { sessionId: 'sess-chain' },
+              record: { id: 't1', title: '主动聊天', prompt: `${PROACTIVE_MARKER}\n随口聊聊` },
+            },
           },
         },
       }),
@@ -1707,7 +1711,7 @@ test('non-round proactive timestamps, zero-schedule chain guard, and bubble mono
     );
     const pHas = prompts[0].text({ agent: { session: { id: 'sess-chain', events: variedAgent.session.events } } });
     assert.doesNotMatch(pHas, /当前无待触发主动提醒/);
-    assert.match(pHas, /当前已有 1 个待触发定时提醒/);
+    assert.match(pHas, /当前已有 1 个待触发主动聊天提醒/);
     assert.match(pHas, /严禁自行四舍五入/);
     assert.doesNotMatch(pHas, /节奏防固化提醒/);
 
@@ -2847,6 +2851,62 @@ test('recentChat handoff sanitizes XML/bare-image noise, bridges consecutive /ne
 
     // Desktop session stays 100% isolated
     assert.equal(prompts[0].text({ agent: { session: { id: 'desktop-session', events: [] } } }), '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('user-created alarms do not block im_schedule_proactive or silence the zero-schedule chain guard', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-im-user-alarm-iso-'));
+  try {
+    const schedPath = join(dir, 'schedule.json');
+    const tasks = {
+      u1: { status: 'active', target: { sessionId: 'sess-alarm' }, record: { id: 'u1', title: '凌晨3点催睡', prompt: '提醒主人睡觉' } },
+      u2: { status: 'active', target: { sessionId: 'sess-alarm' }, record: { id: 'u2', title: '凌晨3点15催睡', prompt: '再提醒一次' } },
+    };
+    const writeTasks = () => writeFileSync(schedPath, JSON.stringify({ tables: { tasks } }), 'utf8');
+    writeTasks();
+
+    const prompts = [];
+    const { ctx, tools } = makeMockCtx({
+      described: { channel: 'qq', botId: 'qq', conversationKey: 'c2c:U1' },
+    });
+    ctx.dshIm.describeConversationSync = () => ({ channel: 'qq', botId: 'qq', conversationKey: 'c2c:U1' });
+    ctx.systemPrompt = { context(p) { prompts.push(p); } };
+    ctx.schedule = {
+      async create(input) {
+        tasks.p1 = {
+          status: 'active',
+          target: { sessionId: input.target.sessionId },
+          record: { id: 'p1', title: input.title, prompt: input.prompt },
+        };
+        writeTasks();
+      },
+    };
+
+    createCompanionPlugin({
+      scheduleFilePath: schedPath,
+      nowFn: () => Date.parse('2026-12-19T11:30:00Z'), // 19:30 Beijing
+      random: () => 0.4,
+    }).apply(ctx, { configFile: false, fileGuard: { enabled: false }, proactiveGuard: { enabled: true, quietHoursEnabled: false } });
+
+    const agent = { session: { id: 'sess-alarm', events: [] } };
+    // 1. With 2 user alarms and 0 managed proactive tasks, chain guard MUST prompt to schedule proactive chat
+    const beforePrompt = prompts[0].text({ agent });
+    assert.match(beforePrompt, /当前无待触发主动提醒/);
+
+    // 2. im_schedule_proactive MUST succeed alongside user alarms and NOT touch them
+    const tool = tools.get('im_schedule_proactive');
+    const firstRes = await tool.execute({ topic: '问问晚饭吃了啥' }, { agent });
+    assert.equal(firstRes.scheduled, true);
+    assert.ok(tasks.u1 && tasks.u2 && tasks.p1);
+
+    // 3. Once 1 managed proactive task exists alongside 2 user alarms, prompt counts 1 (not 3) and duplicate call is declined
+    const afterPrompt = prompts[0].text({ agent });
+    assert.doesNotMatch(afterPrompt, /当前无待触发主动提醒/);
+    assert.match(afterPrompt, /当前已有 1 个待触发主动聊天提醒/);
+    const dupRes = await tool.execute({ topic: '重复' }, { agent });
+    assert.equal(dupRes.scheduled, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

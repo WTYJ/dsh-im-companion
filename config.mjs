@@ -53,6 +53,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   }),
   clockHint: Object.freeze({
     enabled: true,
+    lateNightDateGuardEnabled: true,
+    lateNightStart: '00:00',
+    lateNightEnd: '05:00',
   }),
   proactiveGuard: Object.freeze({
     enabled: true,
@@ -249,6 +252,9 @@ export function normalizeConfig(raw = {}) {
     },
     clockHint: {
       enabled: boolOr(ch.enabled, DEFAULT_CONFIG.clockHint.enabled),
+      lateNightDateGuardEnabled: boolOr(ch.lateNightDateGuardEnabled, DEFAULT_CONFIG.clockHint.lateNightDateGuardEnabled),
+      lateNightStart: timeStrOr(ch.lateNightStart, DEFAULT_CONFIG.clockHint.lateNightStart),
+      lateNightEnd: timeStrOr(ch.lateNightEnd, DEFAULT_CONFIG.clockHint.lateNightEnd),
     },
     proactiveGuard: {
       enabled: boolOr(pg.enabled, DEFAULT_CONFIG.proactiveGuard.enabled),
@@ -390,25 +396,47 @@ export function beijingDateParts(ts) {
 
 const BEIJING_WEEKDAYS = Object.freeze(['周日', '周一', '周二', '周三', '周四', '周五', '周六']);
 
-export function formatBeijingClock(ts) {
-  const { utc8, formatted } = beijingDateParts(ts);
+function formatBeijingIsoDate(ts) {
+  const { utc8 } = beijingDateParts(ts);
   const y = utc8.getUTCFullYear();
   const m = String(utc8.getUTCMonth() + 1).padStart(2, '0');
   const d = String(utc8.getUTCDate()).padStart(2, '0');
-  const wd = BEIJING_WEEKDAYS[utc8.getUTCDay()] ?? '';
-  return `${y}-${m}-${d} ${wd} ${formatted}`;
+  return `${y}-${m}-${d}`;
 }
 
-export function isInQuietHours(ts, guardConfig) {
-  if (!guardConfig?.quietHoursEnabled) return false;
-  const startMin = parseHhMmToMinutes(guardConfig.quietStart ?? '02:30');
-  const endMin = parseHhMmToMinutes(guardConfig.quietEnd ?? '11:30');
+export function formatBeijingClock(ts) {
+  const { utc8, formatted } = beijingDateParts(ts);
+  const wd = BEIJING_WEEKDAYS[utc8.getUTCDay()] ?? '';
+  return `${formatBeijingIsoDate(ts)} ${wd} ${formatted}`;
+}
+
+function isInTimeRange(ts, startHhMm, endHhMm) {
+  const startMin = parseHhMmToMinutes(startHhMm);
+  const endMin = parseHhMmToMinutes(endHhMm);
   if (startMin === null || endMin === null || startMin === endMin) return false;
   const { minuteOfDay } = beijingDateParts(ts);
   if (startMin < endMin) {
     return minuteOfDay >= startMin && minuteOfDay < endMin;
   }
   return minuteOfDay >= startMin || minuteOfDay < endMin;
+}
+
+export function buildBeijingClockHint(ts, clockConfig = DEFAULT_CONFIG.clockHint) {
+  const base = `当前北京时间：${formatBeijingClock(ts)}（24小时制；请以此为准判断当下时段，勿将定时报文中的 UTC 时间或下文建议的下一次提醒时刻误当成当前时间）。`;
+  const guardEnabled = clockConfig?.lateNightDateGuardEnabled !== false;
+  const start = clockConfig?.lateNightStart ?? DEFAULT_CONFIG.clockHint.lateNightStart;
+  const end = clockConfig?.lateNightEnd ?? DEFAULT_CONFIG.clockHint.lateNightEnd;
+  if (guardEnabled && isInTimeRange(ts, start, end)) {
+    const todayIso = formatBeijingIsoDate(ts);
+    const tomorrowIso = formatBeijingIsoDate(new Date(ts).getTime() + 86_400_000);
+    return `${base}【凌晨定闹钟防错日提醒】当前处于设定的熬夜凌晨时段（${start}～${end}），已过零点；对方若说“今晚/今天凌晨 X 点”且 X 点就在接下来几小时内，对应公历日期是今天 ${todayIso} 的凌晨，定闹钟前请务必核对日期，切勿误定到明天 ${tomorrowIso}！`;
+  }
+  return base;
+}
+
+export function isInQuietHours(ts, guardConfig) {
+  if (!guardConfig?.quietHoursEnabled) return false;
+  return isInTimeRange(ts, guardConfig.quietStart ?? '02:30', guardConfig.quietEnd ?? '11:30');
 }
 
 function avoidRoundMinute(ts, earliestTs, guardConfig, random) {

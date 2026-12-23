@@ -6,12 +6,12 @@ import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   beijingDateParts,
+  buildBeijingClockHint,
   computeNextProactiveTimestamp,
   computePreReplyPauseMs,
   computeTailPauseMs,
   computeTypingDelayMs,
   computeWakeUpProactiveTimestamp,
-  formatBeijingClock,
   mergeConfigSections,
   normalizeConfig,
   pickPersistedConfig,
@@ -1376,7 +1376,8 @@ export function createCompanionPlugin({
           name: 'im_send_bubbles',
           description:
             'Send leading short chat bubbles (up to the configured per-turn cap) to the current IM conversation with optional humanized typing delay. '
-            + 'Use this when a reply naturally splits into multiple short messages; always leave the final sentence for your normal assistant reply so nothing is duplicated.',
+            + 'Use this ONLY when a reply naturally splits into distinct short messages and you still have a genuinely new follow-up or closing thought left for your normal final reply; '
+            + 'never send your entire thought in im_send_bubbles and then paraphrase/restate it in the final reply (if there is only one idea, reply directly in a single bubble without calling this tool).',
           parameters: {
             type: 'object',
             additionalProperties: false,
@@ -1420,10 +1421,10 @@ export function createCompanionPlugin({
                 return [{ type: 'text', text: `No bubbles sent (${value.reason ?? 'disabled'}). Continue the reply without repeating any previous delivery.` }];
               }
               const text = [
-                delivered.length > 0 && `Delivered to IM: ${JSON.stringify(delivered)}. Do not repeat these sentences.`,
+                delivered.length > 0 && `Delivered to IM: ${JSON.stringify(delivered)}. Do not repeat or paraphrase these sentences.`,
                 uncertain.length > 0 && `Delivery is uncertain: ${JSON.stringify(uncertain)}. Do not resend or repeat these sentences.`,
                 unsent.length > 0 && `Definitely unsent: ${JSON.stringify(unsent)}. Include any needed unsent content in the remaining reply.`,
-                'Finish with your normal final reply.',
+                'Finish with a distinct short follow-up or closing reply (never restate the same meaning in different words).',
               ].filter(Boolean).join(' ');
               return [{ type: 'text', text }];
             },
@@ -1977,9 +1978,7 @@ export function createCompanionPlugin({
             }
 
             if (cfg.clockHint?.enabled !== false) {
-              lines.push(
-                `当前北京时间：${formatBeijingClock(nowFn())}（24小时制；请以此为准判断当下时段，勿将定时报文中的 UTC 时间或下文建议的下一次提醒时刻误当成当前时间）。`,
-              );
+              lines.push(buildBeijingClockHint(nowFn(), cfg.clockHint));
             }
 
             if (cfg.fileGuard.enabled && (isBoundIm || isProtectedWs)) {
@@ -2047,7 +2046,7 @@ export function createCompanionPlugin({
             const canSendBubbles = isBoundIm ? draftTargetFromConversation(described) : cfg.fallbackTarget.enabled;
             if (cfg.multiBubble.enabled && canSendBubbles && channelAllowed(activeChannel, cfg.multiBubble.channels)) {
               lines.push(
-                `IM 分气泡发送已开启：真人聊天节奏有长有短，请随语境自然变化条数——随口接一句或简短回应时直接发 1 条（不调 im_send_bubbles）；顺口补一句或轻转折时发 2 条（im_send_bubbles 发 1 句 + 正常回复 1 句）；聊开心、撒娇或吐槽时再发 3～${cfg.multiBubble.maxBubblesPerTurn + 1} 条（严禁机械地每轮都固定发 3 条！）。只要决定发多句短话，就必须用 im_send_bubbles 拆成独立气泡，严禁用空行（\\n\\n）把多句话塞进同一个气泡里，也不要重复 im_send_bubbles 已发过的句子；im_send_bubbles 属于正常打字动作，不是干活工具。`,
+                `IM 分气泡发送已开启：真人聊天节奏有长有短，请随语境自然变化条数——随口接一句、只有一层意思时直接发 1 条（不调 im_send_bubbles）；确有两层不同内容、顺口补一句或轻转折时发 2 条（im_send_bubbles 发 1 句 + 正常回复 1 句）；聊开心、撒娇或吐槽时再发 3～${cfg.multiBubble.maxBubblesPerTurn + 1} 条（严禁机械地每轮都固定发 3 条！）。调用 im_send_bubbles 前必须先想好“前导句 + 独立收尾句”的不同意思，严禁把整句话发完进 im_send_bubbles 后再换个说法同义复读凑收尾气泡！只要决定发多句短话，就必须用 im_send_bubbles 拆成独立气泡，严禁用空行（\\n\\n）把多句话塞进同一个气泡里；im_send_bubbles 属于正常打字动作，不是干活工具。`,
               );
               if (detectMultiBubbleDrift(assembly?.agent)) {
                 lines.push(

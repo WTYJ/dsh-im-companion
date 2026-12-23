@@ -23,6 +23,7 @@ import {
 } from '../index.mjs';
 import {
   beijingDateParts,
+  buildBeijingClockHint,
   computeNextProactiveTimestamp,
   computePreReplyPauseMs,
   computeTailPauseMs,
@@ -2733,7 +2734,39 @@ test('clockHint and plainLinkHint inject exact Beijing clock and plain-link guid
 
   const fullIm = runCase({ clockOn: true, linkOn: true, isIm: true });
   assert.match(fullIm, /当前北京时间：2026-12-15 周二 13:51/);
+  assert.doesNotMatch(fullIm, /凌晨定闹钟防错日提醒/);
   assert.match(fullIm, /IM 文本格式提示：聊天框不渲染 Markdown 链接语法/);
+  assert.match(fullIm, /严禁把整句话发完进 im_send_bubbles 后再换个说法同义复读/);
+
+  // Post-midnight (01:49 Beijing) injects explicit date-disambiguation note (today vs tomorrow)
+  const lateNightTs = Date.parse('2026-12-22T17:49:00Z'); // 2026-12-23 Wed 01:49 Beijing
+  const midnightHint = buildBeijingClockHint(lateNightTs);
+  assert.match(midnightHint, /当前北京时间：2026-12-23 周三 01:49/);
+  assert.match(midnightHint, /凌晨定闹钟防错日提醒/);
+  assert.match(midnightHint, /今天 2026-12-23/);
+  assert.match(midnightHint, /明天 2026-12-24/);
+
+  // Independent sub-switch disables late-night date guard while keeping clock line
+  const guardOffHint = buildBeijingClockHint(lateNightTs, {
+    enabled: true,
+    lateNightDateGuardEnabled: false,
+    lateNightStart: '00:00',
+    lateNightEnd: '05:00',
+  });
+  assert.match(guardOffHint, /当前北京时间：2026-12-23 周三 01:49/);
+  assert.doesNotMatch(guardOffHint, /凌晨定闹钟防错日提醒/);
+
+  // Custom late-night window (e.g. 00:00~06:30 includes 05:40; 02:00~05:00 excludes 01:49)
+  const fiveFortyTs = Date.parse('2026-12-22T21:40:00Z'); // 2026-12-23 05:40 Beijing
+  assert.doesNotMatch(buildBeijingClockHint(fiveFortyTs), /凌晨定闹钟防错日提醒/);
+  assert.match(
+    buildBeijingClockHint(fiveFortyTs, { lateNightDateGuardEnabled: true, lateNightStart: '00:00', lateNightEnd: '06:30' }),
+    /凌晨定闹钟防错日提醒.*00:00～06:30/,
+  );
+  assert.doesNotMatch(
+    buildBeijingClockHint(lateNightTs, { lateNightDateGuardEnabled: true, lateNightStart: '02:00', lateNightEnd: '05:00' }),
+    /凌晨定闹钟防错日提醒/,
+  );
 
   const noClock = runCase({ clockOn: false, linkOn: true, isIm: true });
   assert.doesNotMatch(noClock, /当前北京时间：/);

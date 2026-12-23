@@ -1856,8 +1856,8 @@ export function createCompanionPlugin({
               const scheduledAt = new Date(nextTs).toISOString();
               const topic = sanitizeProactiveTopic(args?.topic);
               const proactiveBody = topic
-                ? `在当前 IM 聊天里自然地发一条主动消息（上次留下的话题备忘：${topic}）。不要在聊天里提定时器。`
-                : '在当前 IM 聊天里自然地发一条主动问候。不要在聊天里提定时器。';
+                ? `在当前 IM 聊天里自然地发一条主动消息（旧备忘仅作参考：「${topic}」——发送前请先核对最近几轮真实对话，若期间已聊过相关进展、或上轮刚问过同一件事，请直接忽略旧备忘，自然承接当下最新话题，切勿照念旧备忘重复追问）。不要在聊天里提定时器。`
+                : '在当前 IM 聊天里自然地发一条主动问候（结合最近几轮真实对话自然搭话，切勿重复追问刚问过的问题）。不要在聊天里提定时器。';
               await createManagedProactiveSchedule(sessionId, scheduledAt, proactiveBody, exec?.signal);
               return { scheduled: true, scheduledAt };
             } catch {

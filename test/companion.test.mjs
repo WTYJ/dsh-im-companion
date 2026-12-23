@@ -706,7 +706,8 @@ test('automatic scheduling creates one marked DSH task only after a confirmed em
   assert.equal(withTopic.scheduled, true);
   assert.equal(planned.length, 1);
   assert.match(planned[0].prompt, /^\[DSH IM COMPANION PROACTIVE V1\]\n/);
-  assert.match(planned[0].prompt, /问问晚饭吃了啥 顺便问下小说看到哪了/);
+  assert.match(planned[0].prompt, /旧备忘仅作参考：「问问晚饭吃了啥 顺便问下小说看到哪了」/);
+  assert.match(planned[0].prompt, /切勿照念旧备忘重复追问/);
   assert.equal(planned[0].prompt.split('\n').length, 2);
 });
 

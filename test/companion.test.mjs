@@ -2945,3 +2945,106 @@ test('user-created alarms do not block im_schedule_proactive or silence the zero
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('tools.include isolates IM tools from non-IM desktop sessions and handoff notice formats Beijing time', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-im-include-'));
+  try {
+    mkdirSync(join(dir, '表情包'), { recursive: true });
+    writeFileSync(join(dir, '表情包', 'hi.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(join(dir, '重要日子.md'), '- 测试纪念日：公历 12-25\n', 'utf8');
+    const schedPath = join(dir, 'schedule.json');
+    writeFileSync(schedPath, JSON.stringify({
+      tables: {
+        tasks: {
+          t1: {
+            status: 'active',
+            target: { kind: 'session', sessionId: 'sess-old' },
+            record: { id: 't1', title: '提醒主人放下设备睡觉', scheduledAt: '2026-12-23T18:30:00.000Z', prompt: '去睡吧' },
+          },
+        },
+      },
+    }), 'utf8');
+
+    const includedRegistries = [];
+    const listeners = new Map();
+    const prompts = [];
+    const ctx = {
+      webServer: { register: () => () => {} },
+      schedule: { create: async () => ({}), list: async () => ({ items: [] }), edit: async () => ({}) },
+      dshIm: {
+        describeConversationSync: (sid) => (
+          sid === 'sess-im'
+            ? { channel: 'qq', botId: 'qq-1', conversationKey: 'c2c:U1', draftTarget: { kind: 'c2c', targetId: 'U1' } }
+            : null
+        ),
+        describeConversation: async (sid) => (
+          sid === 'sess-im'
+            ? { channel: 'qq', botId: 'qq-1', conversationKey: 'c2c:U1', draftTarget: { kind: 'c2c', targetId: 'U1' } }
+            : null
+        ),
+        send: async () => ({ sent: true }),
+      },
+      tools: {
+        include(registry) {
+          includedRegistries.push(registry);
+          return () => {};
+        },
+        register() {
+          throw new Error('should use tools.include when available');
+        },
+      },
+      systemPrompt: { context: (p) => prompts.push(p) },
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+        return () => {};
+      },
+    };
+
+    createCompanionPlugin({
+      scheduleFilePath: schedPath,
+      nowFn: () => Date.parse('2026-12-23T16:05:00Z'), // 2026-12-24 00:05 Beijing
+    }).apply(ctx, {
+      configFile: false,
+      fileGuard: { enabled: false },
+      proactiveGuard: { enabled: true },
+      sessionSwitchGuard: { enabled: true, blockFallbackDelivery: true, handoffPendingNotice: true },
+      sticker: { enabled: true, dirName: '表情包' },
+      importantDates: { enabled: true, fileName: '重要日子.md' },
+    });
+
+    assert.equal(includedRegistries.length, 1);
+    const reg = includedRegistries[0];
+
+    // 1. Unscoped query exposes all 4 tool names for DSH conflict/name registration
+    assert.deepEqual(
+      reg.getAll().map((t) => t.name),
+      ['im_send_bubbles', 'im_list_stickers', 'im_list_important_dates', 'im_schedule_proactive'],
+    );
+
+    // 2. Non-IM desktop session gets zero tools
+    const desktopAgent = { workspace: '/tmp/unrelated-code-project', session: { id: 'sess-desktop', events: [] } };
+    assert.deepEqual(reg.getAll(desktopAgent), []);
+    assert.equal(reg.get('im_send_bubbles', desktopAgent), undefined);
+    assert.equal(reg.get('im_schedule_proactive', desktopAgent), undefined);
+
+    // 3. Bound IM session gets all 4 tools
+    const imAgent = { workspace: dir, session: { id: 'sess-im', events: [] } };
+    assert.deepEqual(
+      reg.getAll(imAgent).map((t) => t.name),
+      ['im_send_bubbles', 'im_list_stickers', 'im_list_important_dates', 'im_schedule_proactive'],
+    );
+    assert.equal(reg.get('im_send_bubbles', imAgent)?.name, 'im_send_bubbles');
+
+    // 4. Handoff notice converts UTC 2026-12-23T18:30:00.000Z to Beijing 2026-12-24 周四 02:30
+    for (const fn of listeners.get('dsh-im/session-unbind') || []) {
+      fn({ sessionId: 'sess-old', channel: 'qq', botId: 'qq-1', conversationKey: 'c2c:U1' });
+    }
+    const promptText = prompts[0].text({ agent: imAgent });
+    assert.match(promptText, /新会话提醒交接/);
+    assert.match(promptText, /北京时间 2026-12-24 周四 02:30/);
+    assert.doesNotMatch(promptText, /2026-12-23T18:30:00\.000Z/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

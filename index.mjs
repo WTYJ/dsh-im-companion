@@ -12,6 +12,7 @@ import {
   computeTailPauseMs,
   computeTypingDelayMs,
   computeWakeUpProactiveTimestamp,
+  formatBeijingClock,
   mergeConfigSections,
   normalizeConfig,
   pickPersistedConfig,
@@ -1340,7 +1341,11 @@ export function createCompanionPlugin({
         if (dshIm) activeDshIm = dshIm;
         const tools = toolCtx?.tools ?? null;
         const systemPrompt = toolCtx?.systemPrompt ?? null;
-        if (!dshIm || typeof tools?.register !== 'function' || typeof systemPrompt?.context !== 'function') {
+        if (
+          !dshIm
+          || (typeof tools?.include !== 'function' && typeof tools?.register !== 'function')
+          || typeof systemPrompt?.context !== 'function'
+        ) {
           return;
         }
 
@@ -1733,42 +1738,6 @@ export function createCompanionPlugin({
           },
         });
 
-        tools.register(sendBubblesTool, {
-          when: async ({ agent } = {}) => {
-            const cfg = getConfig();
-            if (!cfg.enabled || !cfg.multiBubble.enabled) return false;
-            const scope = await resolveAgentImScope(agent, cfg);
-            if (!scope.inImScope || !scope.sessionId) return false;
-            if (
-              cfg.sessionSwitchGuard?.enabled
-              && cfg.sessionSwitchGuard?.blockFallbackDelivery
-              && supersededTracker.isSuperseded(scope.sessionId)
-            ) {
-              return false;
-            }
-            if (!scope.isBoundIm && !cfg.fallbackTarget.enabled) return false;
-            if (scope.isBoundIm && !draftTargetFromConversation(scope.described)) return false;
-            const activeChannel = scope.described?.channel ?? cfg.fallbackTarget.preferredChannel;
-            return channelAllowed(activeChannel, cfg.multiBubble.channels);
-          },
-        });
-        tools.register(listStickersTool, {
-          when: async ({ agent } = {}) => {
-            const cfg = getConfig();
-            if (!cfg.enabled || !cfg.sticker.enabled) return false;
-            const scope = await resolveAgentImScope(agent, cfg);
-            return scope.inImScope && scanStickers(scope.ws, cfg.sticker.dirName).length > 0;
-          },
-        });
-        tools.register(listImportantDatesTool, {
-          when: async ({ agent } = {}) => {
-            const cfg = getConfig();
-            if (!cfg.enabled || !cfg.importantDates.enabled) return false;
-            const scope = await resolveAgentImScope(agent, cfg);
-            return scope.inImScope && scanImportantDates(scope.ws, cfg.importantDates, nowFn()).fileFound;
-          },
-        });
-
         const sanitizeProactiveTopic = (raw) => {
           if (typeof raw !== 'string') return '';
           const cleaned = raw
@@ -1787,7 +1756,8 @@ export function createCompanionPlugin({
         }, sessionId, signal);
         const autoScheduleEnabled = (cfg) => cfg.enabled && cfg.proactiveGuard.enabled
           && cfg.proactiveGuard.autoRemindWhenEmpty && typeof activeSchedule?.create === 'function';
-        tools.register({
+
+        const scheduleProactiveTool = Object.freeze({
           name: 'im_schedule_proactive',
           description: 'Schedule one companion-initiated chat when this IM chat has no active plugin proactive chat reminder (user-created alarms do not block this). Optionally pass a short topic memo, or set deferUntilAwake=true when the user explicitly says they are going to sleep (replaces any existing plugin proactive reminder and defers until after waking time without touching user alarms). Use normal DSH schedule tools for reminders requested by the user.',
           parameters: {
@@ -1866,18 +1836,110 @@ export function createCompanionPlugin({
               schedulingSessions.delete(scope);
             }
           },
-        }, {
-          when: async ({ agent } = {}) => {
-            const cfg = getConfig();
-            if (!autoScheduleEnabled(cfg)) return false;
-            const { sessionId, inImScope, isBoundIm } = await resolveAgentImScope(agent, cfg);
-            if (!inImScope || !sessionId || supersededTracker.isSuperseded(sessionId)
-              || (!isBoundIm && !cfg.fallbackTarget.enabled)) return false;
-            const schedules = await findActiveSchedules(sessionId);
-            activeScheduleChecks.set(agent, { turnKey: getTurnKey(sessionId, agent), schedules });
-            return true;
-          },
         });
+
+        const canUseSendBubbles = (cfg, scope) => {
+          if (!cfg.enabled || !cfg.multiBubble.enabled) return false;
+          if (!scope.inImScope || !scope.sessionId) return false;
+          if (
+            cfg.sessionSwitchGuard?.enabled
+            && cfg.sessionSwitchGuard?.blockFallbackDelivery
+            && supersededTracker.isSuperseded(scope.sessionId)
+          ) {
+            return false;
+          }
+          if (!scope.isBoundIm && !cfg.fallbackTarget.enabled) return false;
+          if (scope.isBoundIm && !draftTargetFromConversation(scope.described)) return false;
+          const activeChannel = scope.described?.channel ?? cfg.fallbackTarget.preferredChannel;
+          return channelAllowed(activeChannel, cfg.multiBubble.channels);
+        };
+        const canUseListStickers = (cfg, scope) => (
+          Boolean(cfg.enabled && cfg.sticker.enabled && scope.inImScope)
+          && scanStickers(scope.ws, cfg.sticker.dirName).length > 0
+        );
+        const canUseListImportantDates = (cfg, scope) => (
+          Boolean(cfg.enabled && cfg.importantDates.enabled && scope.inImScope)
+          && scanImportantDates(scope.ws, cfg.importantDates, nowFn()).fileFound
+        );
+        const canUseScheduleProactive = (cfg, scope) => (
+          Boolean(
+            autoScheduleEnabled(cfg)
+            && scope.inImScope
+            && scope.sessionId
+            && !supersededTracker.isSuperseded(scope.sessionId)
+            && (scope.isBoundIm || cfg.fallbackTarget.enabled),
+          )
+        );
+
+        if (typeof tools.include === 'function') {
+          const allTools = [sendBubblesTool, listStickersTool, listImportantDatesTool, scheduleProactiveTool];
+          const allToolsByName = new Map(allTools.map((tool) => [tool.name, tool]));
+          const scopeForSync = (agent) => {
+            const cfg = getConfig();
+            if (!cfg.enabled) return { cfg, scope: null };
+            const sessionId = sessionIdOf(agent?.session);
+            const described = scopedConversation(sessionId);
+            return { cfg, scope: agentImScope(agent, cfg, described) };
+          };
+          const isToolVisibleSync = (toolName, agent) => {
+            if (agent === undefined) return allToolsByName.has(toolName);
+            const { cfg, scope } = scopeForSync(agent);
+            if (!scope || !scope.inImScope) return false;
+            if (toolName === sendBubblesTool.name) return canUseSendBubbles(cfg, scope);
+            if (toolName === listStickersTool.name) return canUseListStickers(cfg, scope);
+            if (toolName === listImportantDatesTool.name) return canUseListImportantDates(cfg, scope);
+            if (toolName === scheduleProactiveTool.name) return canUseScheduleProactive(cfg, scope);
+            return false;
+          };
+          tools.include({
+            get: (toolName, scope) =>
+              isToolVisibleSync(toolName, scope) ? allToolsByName.get(toolName) : undefined,
+            getAll: (scope) => {
+              if (scope === undefined) return allTools;
+              const { cfg, scope: info } = scopeForSync(scope);
+              if (!info || !info.inImScope) return [];
+              const visible = [];
+              if (canUseSendBubbles(cfg, info)) visible.push(sendBubblesTool);
+              if (canUseListStickers(cfg, info)) visible.push(listStickersTool);
+              if (canUseListImportantDates(cfg, info)) visible.push(listImportantDatesTool);
+              if (canUseScheduleProactive(cfg, info)) visible.push(scheduleProactiveTool);
+              return visible;
+            },
+          });
+        } else {
+          tools.register(sendBubblesTool, {
+            when: async ({ agent } = {}) => {
+              const cfg = getConfig();
+              if (!cfg.enabled || !cfg.multiBubble.enabled) return false;
+              return canUseSendBubbles(cfg, await resolveAgentImScope(agent, cfg));
+            },
+          });
+          tools.register(listStickersTool, {
+            when: async ({ agent } = {}) => {
+              const cfg = getConfig();
+              if (!cfg.enabled || !cfg.sticker.enabled) return false;
+              return canUseListStickers(cfg, await resolveAgentImScope(agent, cfg));
+            },
+          });
+          tools.register(listImportantDatesTool, {
+            when: async ({ agent } = {}) => {
+              const cfg = getConfig();
+              if (!cfg.enabled || !cfg.importantDates.enabled) return false;
+              return canUseListImportantDates(cfg, await resolveAgentImScope(agent, cfg));
+            },
+          });
+          tools.register(scheduleProactiveTool, {
+            when: async ({ agent } = {}) => {
+              const cfg = getConfig();
+              if (!autoScheduleEnabled(cfg)) return false;
+              const scope = await resolveAgentImScope(agent, cfg);
+              if (!canUseScheduleProactive(cfg, scope)) return false;
+              const schedules = await findActiveSchedules(scope.sessionId);
+              activeScheduleChecks.set(agent, { turnKey: getTurnKey(scope.sessionId, agent), schedules });
+              return true;
+            },
+          });
+        }
 
         // Mount IM-only pre-reply pause middleware for single-bubble replies
         const preReplyCtx = typeof toolCtx?.on === 'function' ? toolCtx : ctx;
@@ -1953,8 +2015,16 @@ export function createCompanionPlugin({
               const notice = supersededTracker.getHandoffNotice(described.botId, described.conversationKey);
               if (notice) {
                 handoffTurns.set(turnKey, notice);
+                const formatHandoffScheduledAt = (raw) => {
+                  if (!raw) return '';
+                  const ts = Date.parse(raw);
+                  return Number.isFinite(ts) ? `北京时间 ${formatBeijingClock(ts)}` : String(raw);
+                };
                 const descList = notice.tasks
-                  .map((t) => `「${t.title}」${t.scheduledAt ? `（${t.scheduledAt}）` : ''}`)
+                  .map((t) => {
+                    const whenText = formatHandoffScheduledAt(t.scheduledAt);
+                    return `「${t.title}」${whenText ? `（${whenText}）` : ''}`;
+                  })
                   .join('、');
                 lines.push(
                   `【新会话提醒交接】刚才被切换掉的旧会话中曾有未触发的定时提醒：${descList}。如果其中有主人明确约定的重要事项提醒，可按需在本新会话重新定一下；普通闲聊主动提醒无需照搬。`,

@@ -1121,9 +1121,22 @@ export function installSessionBindingGuard(
         return;
       }
       if (typeof schedule.stopSessionTasks === 'function') {
-        await schedule.stopSessionTasks(sid);
-        logger?.info?.(`[${name}] stopped residual schedules for unbound session: ${sid}`);
-        return;
+        let stopped = false;
+        try {
+          await schedule.stopSessionTasks(sid);
+          stopped = true;
+        } catch (err) {
+          try {
+            await schedule.stopSessionTasks([sid]);
+            stopped = true;
+          } catch (arrayErr) {
+            logger?.warn?.(`[${name}] stopSessionTasks failed for ${sid}, falling back to edit delete:`, arrayErr ?? err);
+          }
+        }
+        if (stopped) {
+          logger?.info?.(`[${name}] stopped residual schedules for unbound session: ${sid}`);
+          return;
+        }
       }
       if (typeof schedule.edit === 'function' && typeof schedule.list === 'function') {
         const items = listed ?? await listActiveSchedulesFromService(schedule, sid);

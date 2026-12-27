@@ -3048,3 +3048,92 @@ test('tools.include isolates IM tools from non-IM desktop sessions and handoff n
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('sessionSwitchGuard adapts to DSH 0.4.0 array stopSessionTasks(sessionIds) and falls back to edit delete on error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-im-stop-v04-'));
+  try {
+    const schedPath = join(dir, 'schedule.json');
+    writeFileSync(schedPath, JSON.stringify({
+      tables: {
+        tasks: {
+          t1: {
+            status: 'active',
+            target: { kind: 'session', sessionId: 'old-v04' },
+            record: { id: 't1', title: '睡前提醒', scheduledAt: '2026-12-27T18:30:00.000Z', prompt: '去睡' },
+          },
+        },
+      },
+    }), 'utf8');
+
+    // Case 1: DSH 0.4.0-rc.1 stopSessionTasks(sessionIds) expects an array (calls flatMap)
+    const stoppedBatches = [];
+    const listeners1 = new Map();
+    const ctx1 = {
+      webServer: { register: () => () => {} },
+      schedule: {
+        async stopSessionTasks(sessionIds) {
+          // Exact DSH 0.4.0-rc.1 behavior: calls flatMap on sessionIds
+          const expanded = sessionIds.flatMap((id) => [id]);
+          stoppedBatches.push(expanded);
+        },
+      },
+      on(ev, fn) {
+        if (!listeners1.has(ev)) listeners1.set(ev, []);
+        listeners1.get(ev).push(fn);
+        return () => {};
+      },
+    };
+    createCompanionPlugin({ scheduleFilePath: schedPath }).apply(ctx1, {
+      configFile: false,
+      fileGuard: { enabled: false },
+      sessionSwitchGuard: { enabled: true, autoCleanOldSchedules: true },
+    });
+    for (const fn of listeners1.get('dsh-im/session-unbind') || []) {
+      fn({ sessionId: 'old-v04', channel: 'qq', botId: 'qq-1', conversationKey: 'c2c:U1' });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(stoppedBatches, [['old-v04']]);
+
+    // Case 2: If stopSessionTasks throws for both string and array, cleanly fall through to schedule.edit delete
+    const deletedIds = [];
+    const listeners2 = new Map();
+    const ctx2 = {
+      webServer: { register: () => () => {} },
+      schedule: {
+        async stopSessionTasks() {
+          throw new Error('stopSessionTasks unavailable');
+        },
+        async list() {
+          return {
+            items: [{ id: 't-fallback', status: 'active', target: { kind: 'session', sessionId: 'old-fb' } }],
+            total: 1,
+          };
+        },
+        async edit(req) {
+          if (req.action === 'delete') {
+            deletedIds.push(req.id);
+            return { id: req.id, deleted: true };
+          }
+          return {};
+        },
+      },
+      on(ev, fn) {
+        if (!listeners2.has(ev)) listeners2.set(ev, []);
+        listeners2.get(ev).push(fn);
+        return () => {};
+      },
+    };
+    createCompanionPlugin({ scheduleFilePath: join(dir, 'missing-schedule.json') }).apply(ctx2, {
+      configFile: false,
+      fileGuard: { enabled: false },
+      sessionSwitchGuard: { enabled: true, autoCleanOldSchedules: true },
+    });
+    for (const fn of listeners2.get('dsh-im/session-unbind') || []) {
+      fn({ sessionId: 'old-fb', channel: 'qq', botId: 'qq-1', conversationKey: 'c2c:U2' });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(deletedIds, ['t-fallback']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

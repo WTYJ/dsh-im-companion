@@ -157,12 +157,12 @@ export function buildInboundImageFormatHint(workspaceDir, latestUserText) {
   return `【入站图片格式防错提示】检测到本轮入站图片存在扩展名与真实格式不匹配：${details}。严禁直接对这些误标后缀的 .dsh-im/inbound/ 路径调用 read_image（会触发格式校验报错并在聊天框显示工具失败）；请直接依据消息内嵌的图片内容回复，若确需看高清细节，请改读系统提示中提供的无后缀归一化附件路径。`;
 }
 
-const BARE_IMAGE_PLACEHOLDERS = Object.freeze([
+export const BARE_IMAGE_PLACEHOLDERS = Object.freeze([
   '请分析这张图片。',
   'Analyze this image.',
   'Проанализируйте это изображение.',
 ]);
-const BARE_IMAGE_PLACEHOLDER_SET = new Set(BARE_IMAGE_PLACEHOLDERS);
+export const BARE_IMAGE_PLACEHOLDER_SET = new Set(BARE_IMAGE_PLACEHOLDERS);
 const INJECTED_BLOCK_RE = /^<(?:dsh_im_[a-z_]+)>/i;
 const DSH_IM_XML_TAG_RE = /<(dsh_im_[a-z_]+)>[\s\S]*?<\/\1>/gi;
 

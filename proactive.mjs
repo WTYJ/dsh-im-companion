@@ -1,6 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { isInQuietHours } from './config.mjs';
+import { readFileSync } from 'node:fs';
+import { isInQuietHours, writeFileAtomicSync } from './config.mjs';
 
 export const PROACTIVE_MARKER = '[DSH IM COMPANION PROACTIVE V1]';
 const LEGACY_SCOPE = 'legacy';
@@ -117,8 +116,7 @@ export function createProactiveStateTracker({ stateFile = null, nowFn = Date.now
   const persist = () => {
     if (!stateFile) return;
     try {
-      mkdirSync(dirname(stateFile), { recursive: true });
-      writeFileSync(stateFile, `${JSON.stringify({ version: 2, chats: Object.fromEntries(states) }, null, 2)}\n`, 'utf8');
+      writeFileAtomicSync(stateFile, `${JSON.stringify({ version: 2, chats: Object.fromEntries(states) }, null, 2)}\n`);
     } catch {
       // In-memory counters still apply while the Host is running.
     }

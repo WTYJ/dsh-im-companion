@@ -1,5 +1,6 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { resolveSafeWorkspaceEntry, sanitizeSinglePathSegment, writeFileAtomicSync } from './config.mjs';
 
 const BEIJING_OFFSET_HOURS = 8;
 const MAX_STORED_DAYS_PER_WORKSPACE = 14;
@@ -7,20 +8,7 @@ const GOODNIGHT_RE = /(晚安|去睡|睡觉了|睡觉啦|睡啦|先睡|准备睡
 const BEDTIME_UPDATE_GRACE_MS = 20 * 60_000;
 
 export function sanitizeDiaryDirName(raw, fallback = '日记') {
-  if (typeof raw !== 'string') return fallback;
-  const trimmed = raw.trim();
-  if (
-    !trimmed
-    || isAbsolute(trimmed)
-    || trimmed.includes('/')
-    || trimmed.includes('\\')
-    || trimmed === '.'
-    || trimmed === '..'
-    || /[\u0000-\u001f\u007f]/u.test(trimmed)
-  ) {
-    return fallback;
-  }
-  return trimmed;
+  return sanitizeSinglePathSegment(raw, fallback);
 }
 
 /**
@@ -49,25 +37,7 @@ export function previousDiaryDates(todayDateStr, lookbackDays = 3) {
 }
 
 export function resolveSafeDiaryDir(workspaceDir, dirName = '日记') {
-  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) return null;
-  const safeName = sanitizeDiaryDirName(dirName, '');
-  if (!safeName) return null;
-  try {
-    if (!lstatSync(workspaceDir).isDirectory()) return null;
-    const root = realpathSync(workspaceDir);
-    const candidate = resolve(root, safeName);
-    const rel = relative(root, candidate);
-    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
-    if (!existsSync(candidate)) return null;
-    const st = lstatSync(candidate);
-    if (!st.isDirectory()) return null;
-    const realTarget = realpathSync(candidate);
-    const realRel = relative(root, realTarget);
-    if (!realRel || realRel === '..' || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return null;
-    return realTarget;
-  } catch {
-    return null;
-  }
+  return resolveSafeWorkspaceEntry(workspaceDir, dirName, { kind: 'dir' })?.fullPath ?? null;
 }
 
 function diaryFileStat(diaryDir, dateStr) {
@@ -85,9 +55,7 @@ function diaryFileStat(diaryDir, dateStr) {
 
 function isRealUserEventSource(source) {
   if (!source || typeof source !== 'object') return false;
-  const kind = String(source.kind ?? '').toLowerCase();
-  if (!kind || kind === 'schedule' || kind === 'system' || kind === 'tool' || kind === 'assistant') return false;
-  return true;
+  return String(source.kind ?? '').toLowerCase() === 'user' && source.form !== 'notice';
 }
 
 export function collectChattedDiaryDaysFromEvents(events, cutoffHour = 4) {
@@ -144,12 +112,11 @@ export function createDiaryActivityTracker({ stateFile = null, nowFn = Date.now 
   const persist = () => {
     if (!stateFile) return;
     try {
-      mkdirSync(dirname(stateFile), { recursive: true });
       const payload = {
         version: 1,
         workspaces: Object.fromEntries(workspaces),
       };
-      writeFileSync(stateFile, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+      writeFileAtomicSync(stateFile, `${JSON.stringify(payload, null, 2)}\n`);
     } catch {
       // In-memory state remains active even if disk write fails.
     }

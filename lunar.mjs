@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { resolveSafeWorkspaceEntry } from './config.mjs';
 
 const CHINA_TZ = 'Asia/Shanghai';
 
@@ -283,19 +283,16 @@ export function scanImportantDates(workspaceDir, cfg = {}, nowTs = Date.now()) {
   const fileName = cfg?.fileName || '重要日子.md';
   const windowDays = cfg?.windowDays ?? 30;
 
-  if (!workspaceDir) {
-    return { fileFound: false, fileName, todayIso, todayLunarLabel, upcoming: [], alertItems: [] };
-  }
-  const filePath = join(workspaceDir, fileName);
-  if (!existsSync(filePath)) {
+  const safeEntry = resolveSafeWorkspaceEntry(workspaceDir, fileName, { kind: 'file' });
+  if (!safeEntry) {
     return { fileFound: false, fileName, todayIso, todayLunarLabel, upcoming: [], alertItems: [] };
   }
   try {
-    const content = readFileSync(filePath, 'utf8');
+    const content = readFileSync(safeEntry.fullPath, 'utf8');
     const entries = parseImportantDatesMarkdown(content);
     const upcoming = computeUpcomingImportantDates(entries, todayIso, windowDays);
     const alertItems = upcoming.filter((item) => item.inAlertWindow);
-    return { fileFound: true, fileName, todayIso, todayLunarLabel, upcoming, alertItems };
+    return { fileFound: true, fileName: safeEntry.safeName, todayIso, todayLunarLabel, upcoming, alertItems };
   } catch {
     return { fileFound: false, fileName, todayIso, todayLunarLabel, upcoming: [], alertItems: [] };
   }

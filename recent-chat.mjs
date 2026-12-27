@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { beijingDateParts } from './config.mjs';
+import { readFileSync } from 'node:fs';
+import { beijingDateParts, writeFileAtomicSync } from './config.mjs';
+import { BARE_IMAGE_PLACEHOLDER_SET } from './inbound-image.mjs';
 
 const MAX_CHATS = 20;
 const DEFAULT_MAX_TURNS = 8;
@@ -12,11 +12,6 @@ const MAX_ASSISTANT_CHARS = 90;
 const STRIP_XML_BLOCKS_RE = /<(system-reminder|dsh_im_[a-z_]+)>[\s\S]*?<\/\1>/gi;
 const IMAGE_CAPTION_LINE_RE = /^图片\s*\d+（原图文件：[^）]*）$/;
 const IMAGE_ORIGINALS_NOTE_RE = /^(?:图片原文件已保存到工作区|Original images are saved in the workspace|Оригиналы изображений сохранены в рабочей области)/;
-const BARE_IMAGE_PLACEHOLDERS = new Set([
-  '请分析这张图片。',
-  'Analyze this image.',
-  'Проанализируйте это изображение.',
-]);
 
 function chatKey(botId, conversationKey) {
   if (!botId || !conversationKey) return null;
@@ -53,7 +48,7 @@ export function summarizeUserContents(contents, { sawProactive = false, maxChars
           const line = rawLine.trim();
           if (!line) continue;
           if (IMAGE_CAPTION_LINE_RE.test(line) || IMAGE_ORIGINALS_NOTE_RE.test(line)) continue;
-          if (BARE_IMAGE_PLACEHOLDERS.has(line)) {
+          if (BARE_IMAGE_PLACEHOLDER_SET.has(line)) {
             hasImage = true;
             continue;
           }
@@ -62,9 +57,9 @@ export function summarizeUserContents(contents, { sawProactive = false, maxChars
       }
     } else if (typeof content === 'string') {
       const stripped = content.replace(STRIP_XML_BLOCKS_RE, '').trim();
-      if (stripped && !BARE_IMAGE_PLACEHOLDERS.has(stripped)) {
+      if (stripped && !BARE_IMAGE_PLACEHOLDER_SET.has(stripped)) {
         pieces.push(stripped);
-      } else if (BARE_IMAGE_PLACEHOLDERS.has(stripped)) {
+      } else if (BARE_IMAGE_PLACEHOLDER_SET.has(stripped)) {
         hasImage = true;
       }
     }
@@ -130,9 +125,8 @@ export function createRecentChatTracker({ stateFile = null, nowFn = Date.now } =
   const persist = () => {
     if (!stateFile) return;
     try {
-      mkdirSync(dirname(stateFile), { recursive: true });
       const obj = Object.fromEntries(chats.entries());
-      writeFileSync(stateFile, `${JSON.stringify({ version: 1, chats: obj }, null, 2)}\n`, 'utf8');
+      writeFileAtomicSync(stateFile, `${JSON.stringify({ version: 1, chats: obj }, null, 2)}\n`);
     } catch {
       // Best-effort persistence; in-memory state still works.
     }

@@ -1,10 +1,67 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { sanitizeDiaryDirName } from './diary.mjs';
 
 const PLUGIN_ROOT = dirname(fileURLToPath(import.meta.url));
+
+export function sanitizeSinglePathSegment(raw, fallback = '') {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (
+    !trimmed
+    || isAbsolute(trimmed)
+    || trimmed.includes('/')
+    || trimmed.includes('\\')
+    || trimmed.includes(':')
+    || trimmed === '.'
+    || trimmed === '..'
+    || /[\u0000-\u001f\u007f]/u.test(trimmed)
+  ) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+export function resolveSafeWorkspaceEntry(workspaceDir, entryName, { kind = 'any' } = {}) {
+  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) return null;
+  const safeName = sanitizeSinglePathSegment(entryName, '');
+  if (!safeName) return null;
+  try {
+    if (!lstatSync(workspaceDir).isDirectory()) return null;
+    const root = realpathSync(workspaceDir);
+    const candidate = resolve(root, safeName);
+    const rel = relative(root, candidate);
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+    if (!existsSync(candidate)) return null;
+    const st = lstatSync(candidate);
+    if (kind === 'dir' && !st.isDirectory()) return null;
+    if (kind === 'file' && !st.isFile()) return null;
+    if (kind === 'any' && st.isSymbolicLink()) return null;
+    const realTarget = realpathSync(candidate);
+    const realRel = relative(root, realTarget);
+    if (!realRel || realRel === '..' || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return null;
+    return { safeName, fullPath: realTarget };
+  } catch {
+    return null;
+  }
+}
+
+export function writeFileAtomicSync(filePath, content) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    writeFileSync(tmpPath, content, 'utf8');
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore temp cleanup errors
+    }
+    throw err;
+  }
+}
 
 function defaultConfigFilePath() {
   const localFile = join(PLUGIN_ROOT, 'companion-settings.json');
@@ -239,7 +296,7 @@ export function normalizeConfig(raw = {}) {
     },
     sticker: {
       enabled: boolOr(st.enabled, DEFAULT_CONFIG.sticker.enabled),
-      dirName: typeof st.dirName === 'string' && st.dirName.trim() ? st.dirName.trim() : DEFAULT_CONFIG.sticker.dirName,
+      dirName: sanitizeSinglePathSegment(st.dirName, DEFAULT_CONFIG.sticker.dirName),
     },
     qqFaceHint: {
       enabled: boolOr(qfh.enabled, DEFAULT_CONFIG.qqFaceHint.enabled),
@@ -293,14 +350,12 @@ export function normalizeConfig(raw = {}) {
     },
     importantDates: {
       enabled: boolOr(idates.enabled, DEFAULT_CONFIG.importantDates.enabled),
-      fileName: typeof idates.fileName === 'string' && idates.fileName.trim()
-        ? idates.fileName.trim()
-        : DEFAULT_CONFIG.importantDates.fileName,
+      fileName: sanitizeSinglePathSegment(idates.fileName, DEFAULT_CONFIG.importantDates.fileName),
       windowDays: Math.floor(numOr(idates.windowDays, DEFAULT_CONFIG.importantDates.windowDays, { min: 1, max: 120 })),
     },
     diaryGuard: {
       enabled: boolOr(dg.enabled, DEFAULT_CONFIG.diaryGuard.enabled),
-      dirName: sanitizeDiaryDirName(dg.dirName, DEFAULT_CONFIG.diaryGuard.dirName),
+      dirName: sanitizeSinglePathSegment(dg.dirName, DEFAULT_CONFIG.diaryGuard.dirName),
       cutoffHour: Math.floor(numOr(dg.cutoffHour, DEFAULT_CONFIG.diaryGuard.cutoffHour, { min: 0, max: 8 })),
       lookbackDays: Math.floor(numOr(dg.lookbackDays, DEFAULT_CONFIG.diaryGuard.lookbackDays, { min: 1, max: 7 })),
       remindOnGoodnight: boolOr(dg.remindOnGoodnight, DEFAULT_CONFIG.diaryGuard.remindOnGoodnight),

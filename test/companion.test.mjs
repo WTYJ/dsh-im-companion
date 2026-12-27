@@ -37,7 +37,7 @@ import { draftTargetFromConversation } from '../route.mjs';
 import { buildKeepAwakeCommand, buildSleepDisplayCommand, createKeepAwakeManager } from '../keep-awake.mjs';
 import { parseImportantDatesMarkdown, resolveNextLunarOccurrence, resolveNextSolarOccurrence, scanImportantDates } from '../lunar.mjs';
 import { buildQqFaceHint, extractQqFaceNames } from '../qq-face.mjs';
-import { buildDiaryGuardHint, diaryDateOf, sanitizeDiaryDirName } from '../diary.mjs';
+import { buildDiaryGuardHint, collectChattedDiaryDaysFromEvents, diaryDateOf, sanitizeDiaryDirName } from '../diary.mjs';
 import { buildBareImagePlaceholderHint, buildInboundImageFormatHint, detectImageFormatFromBytes } from '../inbound-image.mjs';
 import { createRecentChatTracker, summarizeAssistantParts, summarizeUserContents } from '../recent-chat.mjs';
 import { PROACTIVE_MARKER, proactiveScope } from '../proactive.mjs';
@@ -3133,6 +3133,147 @@ test('sessionSwitchGuard adapts to DSH 0.4.0 array stopSessionTasks(sessionIds) 
     }
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(deletedIds, ['t-fallback']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diaryGuard ignores DSH internal agent-instructions/runtime-context events and blocks path traversal for stickers/importantDates', () => {
+  const days = collectChattedDiaryDaysFromEvents([
+    { type: 'user/message', time: '2026-12-24T12:00:00+08:00', data: { source: { kind: 'agent-instructions' } } },
+    { type: 'user/message', time: '2026-12-25T12:00:00+08:00', data: { source: { kind: 'runtime-context' } } },
+    { type: 'user/message', time: '2026-12-25T14:00:00+08:00', data: { source: { kind: 'user', form: 'notice' } } },
+    { type: 'user/message', time: '2026-12-26T12:00:00+08:00', data: { source: { kind: 'schedule' } } },
+    { type: 'user/message', time: '2026-12-27T12:00:00+08:00', data: { source: { kind: 'user' } } },
+  ], 4);
+  assert.deepEqual([...days], ['2026-12-27']);
+
+  const normalized = normalizeConfig({
+    sticker: { dirName: '../outside' },
+    importantDates: { fileName: '/etc/passwd' },
+  });
+  assert.equal(normalized.sticker.dirName, '表情');
+  assert.equal(normalized.importantDates.fileName, '重要日子.md');
+
+  const root = mkdtempSync(join(tmpdir(), 'dsh-im-safe-path-'));
+  try {
+    const ws = join(root, 'ws');
+    const outsideDir = join(root, 'outside-stickers');
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, 'leak.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const outsideFile = join(root, 'secret.md');
+    writeFileSync(outsideFile, '| 机密 | 公历 | 12-28 | 7 | |\n', 'utf8');
+    symlinkSync(outsideDir, join(ws, '表情'));
+    symlinkSync(outsideFile, join(ws, '重要日子.md'));
+
+    assert.deepEqual(scanStickers(ws, '../outside-stickers'), []);
+    assert.deepEqual(scanStickers(ws, '表情'), []);
+    assert.equal(scanImportantDates(ws, { fileName: '../secret.md' }).fileFound, false);
+    assert.equal(scanImportantDates(ws, { fileName: '重要日子.md' }).fileFound, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('tools.include populates schedule.list() fallback cache when schedule.json is unreadable and keeps prompts persona-neutral', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-im-sched-fb-'));
+  try {
+    const listeners = new Map();
+    const prompts = [];
+    const routes = new Map();
+    let listCalls = 0;
+    const ctx = {
+      connection: ownerConnection,
+      webServer: {
+        register(route) {
+          routes.set(route.path, route.handler);
+          return () => {};
+        },
+      },
+      schedule: {
+        async create() {
+          return { id: 'created-1' };
+        },
+        async list() {
+          listCalls += 1;
+          return {
+            items: [{
+              id: 'sched-1',
+              target: { kind: 'session', sessionId: 'sess-im-fb' },
+              record: { id: 'sched-1', title: '主动聊天', prompt: `${PROACTIVE_MARKER}\n随口问候` },
+            }],
+            total: 1,
+          };
+        },
+      },
+      dshIm: {
+        describeConversationSync: (sid) => (
+          sid === 'sess-im-fb'
+            ? { channel: 'qq', botId: 'qq-1', conversationKey: 'c2c:U1', draftTarget: { kind: 'c2c', targetId: 'U1' } }
+            : null
+        ),
+        describeConversation: async (sid) => (
+          sid === 'sess-im-fb'
+            ? { channel: 'qq', botId: 'qq-1', conversationKey: 'c2c:U1', draftTarget: { kind: 'c2c', targetId: 'U1' } }
+            : null
+        ),
+      },
+      tools: { include: () => () => {} },
+      systemPrompt: { context: (p) => prompts.push(p) },
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+        return () => {};
+      },
+    };
+
+    createCompanionPlugin({
+      sleepFn: async () => {},
+      scheduleFilePath: join(dir, 'nonexistent-schedule.json'),
+      nowFn: () => Date.parse('2026-12-27T08:00:00Z'),
+    }).apply(ctx, {
+      configFile: false,
+      fileGuard: { enabled: false },
+      proactiveGuard: { enabled: true, autoRemindWhenEmpty: true },
+    });
+
+    const agent = { workspace: dir, session: { id: 'sess-im-fb', turn: 1, events: [] } };
+    const preSteps = listeners.get('agent/pre-step') || [];
+    for (const mw of preSteps) {
+      await mw({ agent, step: 1, turn: 1 }, async () => ({
+        kind: 'enter',
+        messages: [{ source: { kind: 'user' }, content: 'hi' }],
+      }));
+    }
+    assert.equal(listCalls, 1);
+
+    const promptText = prompts[0].text({ agent });
+    assert.match(promptText, /当前已有 1 个待触发主动聊天提醒/);
+    assert.doesNotMatch(promptText, /当前无待触发主动提醒/);
+    assert.doesNotMatch(promptText, /主人/);
+
+    // Oversize POST body returns 413 and stops consuming stream
+    const handler = routes.get('/dsh-im-companion/settings');
+    const req = new EventEmitter();
+    req.method = 'POST';
+    req.headers = { ...jsonHeaders };
+    let paused = false;
+    req.pause = () => { paused = true; };
+    const resHeaders = {};
+    let resBody = '';
+    const res = {
+      statusCode: 0,
+      setHeader(k, v) { resHeaders[k.toLowerCase()] = v; },
+      end(chunk = '') { resBody += chunk; },
+    };
+    const pending = handler(req, res, { principal: { kind: 'owner' } });
+    req.emit('data', Buffer.alloc(70 * 1024, 'a'));
+    await pending;
+    assert.equal(res.statusCode, 413);
+    assert.equal(paused, true);
+    assert.equal(resHeaders.connection, 'close');
+    assert.equal(JSON.parse(resBody).ok, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

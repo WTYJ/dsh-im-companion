@@ -1,6 +1,6 @@
 import {
-  closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync,
-  openSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync,
+  closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync,
+  openSync, readdirSync, readFileSync, realpathSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -17,6 +17,8 @@ import {
   normalizeConfig,
   pickPersistedConfig,
   resolveLiveConfig,
+  resolveSafeWorkspaceEntry,
+  writeFileAtomicSync,
 } from './config.mjs';
 import { draftTargetFromConversation } from './route.mjs';
 import { createKeepAwakeManager } from './keep-awake.mjs';
@@ -397,11 +399,10 @@ function sleep(ms, signal) {
 }
 
 export function scanStickers(workspaceDir, dirName = '表情') {
-  if (!workspaceDir) return [];
-  const dirPath = join(workspaceDir, dirName);
+  const safeDir = resolveSafeWorkspaceEntry(workspaceDir, dirName, { kind: 'dir' });
+  if (!safeDir) return [];
   try {
-    if (!statSync(dirPath).isDirectory()) return [];
-    const entries = readdirSync(dirPath, { withFileTypes: true });
+    const entries = readdirSync(safeDir.fullPath, { withFileTypes: true });
     const items = [];
     for (const entry of entries) {
       if (!entry.isFile()) continue;
@@ -411,7 +412,7 @@ export function scanStickers(workspaceDir, dirName = '表情') {
       items.push({
         name: entry.name.slice(0, -ext.length),
         fileName: entry.name,
-        relativePath: `${dirName}/${entry.name}`,
+        relativePath: `${safeDir.safeName}/${entry.name}`,
       });
     }
     return items.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
@@ -495,7 +496,6 @@ export async function resolveDeliveryRoute(dshIm, sessionId, cfg, { isSuperseded
   } catch {
     return null;
   }
-  return null;
 }
 
 function sameDeliveryRoute(previous, next) {
@@ -523,24 +523,50 @@ function readJsonBody(request) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
-    request.on('data', (chunk) => {
+    let settled = false;
+    const detach = () => {
+      request.removeListener?.('data', onData);
+      request.removeListener?.('end', onEnd);
+      request.removeListener?.('error', onError);
+    };
+    const onData = (chunk) => {
+      if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > 64 * 1024) {
-        reject(new Error('Payload too large'));
+        settled = true;
+        chunks.length = 0;
+        detach();
+        request.pause?.();
+        const err = new Error('Payload too large');
+        err.code = 'PAYLOAD_TOO_LARGE';
+        err.statusCode = 413;
+        reject(err);
         return;
       }
       chunks.push(buf);
-    });
-    request.on('end', () => {
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      detach();
       try {
         const text = Buffer.concat(chunks).toString('utf8');
         resolve(text.trim() ? JSON.parse(text) : {});
       } catch (err) {
         reject(err);
       }
-    });
-    request.on('error', reject);
+    };
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      detach();
+      reject(err);
+    };
+    request.on('data', onData);
+    request.on('end', onEnd);
+    request.on('error', onError);
   });
 }
 
@@ -551,8 +577,7 @@ export function saveLiveConfig(baseConfig, patch = {}, syncFileGuard = applyFile
     configFile: baseConfig.configFile ?? false,
   });
   if (baseConfig.configFile) {
-    mkdirSync(dirname(baseConfig.configFile), { recursive: true });
-    writeFileSync(baseConfig.configFile, `${JSON.stringify(pickPersistedConfig(next), null, 2)}\n`, 'utf8');
+    writeFileAtomicSync(baseConfig.configFile, `${JSON.stringify(pickPersistedConfig(next), null, 2)}\n`);
   }
   syncFileGuard?.(next.enabled ? next.fileGuard : null);
   return next;
@@ -637,7 +662,11 @@ function mountSettingsHttp(
         sendJson(response, 405, { ok: false, error: 'method-not-allowed' });
       } catch (err) {
         logger?.warn?.(`[${name}] settings HTTP error:`, err);
-        sendJson(response, 400, { ok: false, error: String(err?.message ?? err) });
+        const status = Number.isInteger(err?.statusCode) ? err.statusCode : 400;
+        if (err?.code === 'PAYLOAD_TOO_LARGE') {
+          response.setHeader?.('Connection', 'close');
+        }
+        sendJson(response, status, { ok: false, error: String(err?.message ?? err) });
       }
     },
   });
@@ -978,8 +1007,7 @@ export function createSupersededSessionTracker({
   const persist = () => {
     if (!stateFile) return;
     try {
-      mkdirSync(dirname(stateFile), { recursive: true });
-      writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+      writeFileAtomicSync(stateFile, `${JSON.stringify(state, null, 2)}\n`);
     } catch {
       // ignore write errors
     }
@@ -1990,11 +2018,33 @@ export function createCompanionPlugin({
               },
             },
           );
+          const disposeScheduleFallback = typeof tools.include === 'function'
+            ? preReplyCtx.on('agent/pre-step', async (payload, next) => {
+                const decision = typeof next === 'function' ? await next() : payload;
+                if (decision?.kind !== 'enter' || (Number.isInteger(payload?.step) && payload.step !== 1)) {
+                  return decision;
+                }
+                const cfg = getConfig();
+                if (!autoScheduleEnabled(cfg)) return decision;
+                const agent = payload?.agent;
+                const sessionId = sessionIdOf(agent?.session);
+                if (!agent || !sessionId) return decision;
+                if (readActiveSchedulesForSession(sessionId, scheduleFilePath) !== null) return decision;
+                const scope = await resolveAgentImScope(agent, cfg);
+                if (!canUseScheduleProactive(cfg, scope)) return decision;
+                const schedules = await listActiveSchedulesFromService(activeSchedule, sessionId);
+                activeScheduleChecks.set(agent, { turnKey: getTurnKey(sessionId, agent), schedules });
+                return decision;
+              }, { global: true })
+            : null;
           if (disposePreReply && typeof preReplyCtx?.effect === 'function') {
             preReplyCtx.effect(() => disposePreReply, `${name}: pre-reply pause`);
           }
           if (disposeProactive && typeof preReplyCtx?.effect === 'function') {
             preReplyCtx.effect(() => disposeProactive, `${name}: proactive admission`);
+          }
+          if (disposeScheduleFallback && typeof preReplyCtx?.effect === 'function') {
+            preReplyCtx.effect(() => disposeScheduleFallback, `${name}: schedule fallback cache`);
           }
         }
 
@@ -2040,7 +2090,7 @@ export function createCompanionPlugin({
                   })
                   .join('、');
                 lines.push(
-                  `【新会话提醒交接】刚才被切换掉的旧会话中曾有未触发的定时提醒：${descList}。如果其中有主人明确约定的重要事项提醒，可按需在本新会话重新定一下；普通闲聊主动提醒无需照搬。`,
+                  `【新会话提醒交接】刚才被切换掉的旧会话中曾有未触发的定时提醒：${descList}。如果其中有对方明确约定的重要事项提醒，可按需在本新会话重新定一下；普通闲聊主动提醒无需照搬。`,
                 );
               }
             }
@@ -2076,7 +2126,7 @@ export function createCompanionPlugin({
                 const check = proactiveTracker.checkOrCommitProactive(turnKey, cfg.proactiveGuard, { scope });
                 if (!check.allowed) {
                   lines.push(
-                    `【主动消息熔断已触发（${check.reason}）】主人尚未回复、处于冷却期或正在睡眠免打扰时段，本轮请不要再定新的主动提醒。`,
+                    `【主动消息熔断已触发（${check.reason}）】对方尚未回复、处于冷却期或正在睡眠免打扰时段，本轮请不要再定新的主动提醒。`,
                   );
                   return lines.join('\n');
                 }
@@ -2087,7 +2137,7 @@ export function createCompanionPlugin({
               const suggestedTimeStr = beijingDateParts(suggestedNextTs).formatted;
               if (st.unrepliedCount >= cfg.proactiveGuard.maxUnreplied) {
                 lines.push(
-                  `IM 主动消息管控：你已连续主动找主人 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied} 次未获回复，请暂停定新的主动聊天提醒，等主人回复后再继续。`,
+                  `IM 主动消息管控：你已连续主动找对方 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied} 次未获回复，请暂停定新的主动聊天提醒，等对方回复后再继续。`,
                 );
               } else {
                 const quietNote = cfg.proactiveGuard.quietHoursEnabled
@@ -2108,18 +2158,18 @@ export function createCompanionPlugin({
                   : null;
                 if (autoRemind && activeManagedSchedules && activeManagedSchedules.length === 0) {
                   lines.push(
-                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；每隔约 ${cooldownH} 小时可主动找他一次。`,
+                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，对方一回复即归零）；每隔约 ${cooldownH} 小时可主动找对方一次。`,
                   );
                   lines.push(
                     `【当前无待触发主动提醒】请调用 im_schedule_proactive 安排一条单次主动聊天提醒（可顺手传简短 topic 备忘，时间会自动选好非整点；若对方明确说去睡/晚安，传 deferUntilAwake: true 即可自动顺延到预计睡醒时间 ${cfg.proactiveGuard.quietEnd} 之后，切勿手动删除插件主动任务导致断链）。用户明确要求的提醒仍使用 DSH 的普通定时工具。`,
                   );
                 } else if (autoRemind && activeManagedSchedules && activeManagedSchedules.length > 0) {
                   lines.push(
-                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；当前已有 ${activeManagedSchedules.length} 个待触发主动聊天提醒，无需重复创建（若对方此时明确说去睡/晚安，可调用 im_schedule_proactive 并传 deferUntilAwake: true，自动将已有主动聊天顺延到 ${cfg.proactiveGuard.quietEnd} 后，切勿手动删掉留白）；下一次新建主动提醒的未来建议时刻为北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
+                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，对方一回复即归零）；当前已有 ${activeManagedSchedules.length} 个待触发主动聊天提醒，无需重复创建（若对方此时明确说去睡/晚安，可调用 im_schedule_proactive 并传 deferUntilAwake: true，自动将已有主动聊天顺延到 ${cfg.proactiveGuard.quietEnd} 后，切勿手动删掉留白）；下一次新建主动提醒的未来建议时刻为北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
                   );
                 } else {
                   lines.push(
-                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，主人一回复即归零）；每隔约 ${cooldownH} 小时可主动找他一次，若要定下一次主动提醒，未来建议时刻为北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
+                    `IM 主动消息管控：当前未回复主动次数 ${st.unrepliedCount}/${cfg.proactiveGuard.maxUnreplied}（上限 ${cfg.proactiveGuard.maxUnreplied} 次，对方一回复即归零）；每隔约 ${cooldownH} 小时可主动找对方一次，若要定下一次主动提醒，未来建议时刻为北京时间 ${suggestedTimeStr}${quietNote}${roundNote}。`,
                   );
                 }
               }
